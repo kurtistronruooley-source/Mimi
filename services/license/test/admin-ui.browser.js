@@ -1,0 +1,77 @@
+// Run against the loopback preview with playwright-cli run-code --filename.
+async page => {
+  const check = (condition, label) => { if (!condition) throw new Error(label); };
+  if (!page.url().startsWith('http://127.0.0.1:18461/')) throw new Error('Only the disposable loopback preview is permitted');
+  await page.unrouteAll({ behavior: 'wait' });
+  await page.goto('http://127.0.0.1:18461/preview');
+  await page.getByRole('button', { name: 'student-01', exact: true }).waitFor();
+  await page.getByRole('searchbox').fill('张同学');
+  check(await page.locator('tbody tr').count() === 1, 'Name search must find matching account');
+  await page.getByRole('searchbox').fill('');
+  const before = await page.locator('main > .table-scroll').boundingBox();
+  await page.getByRole('button', { name: 'student-01', exact: true }).click();
+  check(await page.getByRole('dialog', { name: '账号信息控制面板' }).isVisible(), 'Details must be a modal');
+  const after = await page.locator('main > .table-scroll').boundingBox();
+  check(Math.abs(before.width - after.width) < 1, 'Opening detail must not squeeze the list');
+  await page.locator('.events li').first().waitFor();
+  await page.route('**/accounts/*/events', async route => {
+    await new Promise(resolve => setTimeout(resolve, 800));
+    await route.continue();
+  });
+  await page.evaluate(() => {
+    window.tcCleared = false;
+    window.tcHistory = document.querySelector('.events');
+    window.tcHistory.scrollTop = 160;
+    new MutationObserver(() => {
+      if (!document.querySelector('.events li')) window.tcCleared = true;
+    }).observe(document.querySelector('.events'), { childList: true });
+  });
+  await page.getByRole('button', { name: '刷新记录', exact: true }).click();
+  await page.waitForTimeout(1200);
+  if (await page.evaluate(() => window.tcCleared)) throw new Error('History cleared during refresh: reading position is lost');
+  check(await page.evaluate(() => document.querySelector('.events') === window.tcHistory && window.tcHistory.scrollTop === 160), 'History identity/scroll must survive delayed refresh');
+  await page.getByRole('button', { name: '修改所属姓名', exact: true }).click();
+  const editor = page.getByRole('dialog', { name: '修改所属姓名', exact: true });
+  await editor.getByRole('textbox', { name: '所属姓名', exact: true }).fill('正在输入的新姓名');
+  await page.clock.install();
+  await page.clock.runFor(30_100);
+  await page.clock.resume();
+  await page.waitForTimeout(1200);
+  check(await editor.getByRole('textbox', { name: '所属姓名', exact: true }).inputValue() === '正在输入的新姓名', 'Polling must not reset name draft');
+  check(await page.evaluate(() => document.querySelector('.events') === window.tcHistory && window.tcHistory.scrollTop === 160 && !window.tcCleared), 'Automatic poll must preserve history');
+  await editor.getByRole('button', { name: '确认', exact: true }).click();
+  await editor.waitFor({ state: 'detached' });
+  await page.waitForFunction(() => document.querySelector('.account-identity strong')?.textContent === '正在输入的新姓名');
+  await page.getByRole('button', { name: '修改到期时间', exact: true }).click();
+  await page.keyboard.press('Escape');
+  check(await page.getByRole('dialog').count() === 1, 'Escape must dismiss nested editor only');
+  await page.getByRole('checkbox', { name: '全部操作', exact: true }).check();
+  await page.unrouteAll({ behavior: 'wait' });
+  await page.route('**/accounts/*/events', route => route.abort());
+  await page.getByRole('button', { name: '刷新记录', exact: true }).click();
+  await page.getByRole('button', { name: '重试', exact: true }).waitFor();
+  check(await page.locator('.events li').count() > 0, 'Read failure must retain history');
+  await page.unrouteAll({ behavior: 'wait' });
+  await page.getByRole('button', { name: '重试', exact: true }).click();
+  await page.getByRole('button', { name: '重试', exact: true }).waitFor({ state: 'detached' });
+  await page.setViewportSize({ width: 520, height: 800 });
+  check(await page.evaluate(() => { const el = document.querySelector('dialog.account-panel'); const r = el.getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth && el.scrollWidth <= el.clientWidth; }), 'Narrow modal must fit viewport without horizontal clipping');
+  await page.screenshot({ path: 'output/playwright/teacher-cui-admin-panel-narrow.png' });
+  await page.keyboard.press('Escape');
+  check(await page.getByRole('dialog').count() === 0, 'Escape must close details');
+  check(await page.getByRole('button', { name: 'student-01', exact: true }).evaluate(el => el === document.activeElement), 'Closing details must restore entry focus');
+  await page.getByRole('button', { name: '创建账号', exact: true }).click();
+  const create = page.getByRole('dialog', { name: '创建学员账号', exact: true });
+  await create.getByRole('textbox', { name: '所属姓名', exact: true }).fill('新学员');
+  await create.locator('input[pattern]').fill('browser-student');
+  await create.getByRole('button', { name: '确认', exact: true }).click();
+  const handoff = page.getByRole('dialog', { name: '账号已创建', exact: true });
+  await handoff.waitFor();
+  check(await handoff.getByRole('button', { name: '完成', exact: true }).isDisabled(), 'Generated password handoff must require acknowledgement');
+  await handoff.getByRole('checkbox').check();
+  await handoff.getByRole('button', { name: '完成', exact: true }).click();
+  await page.getByRole('button', { name: 'browser-student', exact: true }).waitFor();
+  check((await page.getByRole('row').filter({ hasText: 'browser-student' }).innerText()).includes('新学员'), 'Created name must appear in list');
+  await page.setViewportSize({ width: 1280, height: 800 });
+  console.log('PASS: name search/create/edit, modal layout, delayed/manual/automatic refresh, draft/scroll preservation, failure retry, nested Escape/focus, narrow viewport, password handoff');
+}

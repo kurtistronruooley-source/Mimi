@@ -1,0 +1,325 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --mimi-ui-font: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text",
+    "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei",
+    "DengXian", "SimHei", "Noto Sans CJK SC", "Hiragino Sans",
+    "Yu Gothic UI", "Meiryo", "Malgun Gothic", system-ui, sans-serif;
+  font-family: var(--mimi-ui-font);
+}
+
+:root:lang(ja) {
+  --mimi-ui-font: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text",
+    "Segoe UI", "Hiragino Sans", "Yu Gothic UI", "Meiryo", "Noto Sans CJK JP",
+    "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei",
+    "DengXian", "SimHei", "Malgun Gothic", system-ui, sans-serif;
+}
+
+:root:lang(zh-TW) {
+  --mimi-ui-font: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text",
+    "Segoe UI", "PingFang TC", "Microsoft JhengHei UI", "Microsoft JhengHei",
+    "Noto Sans CJK TC", "Hiragino Sans", "Yu Gothic UI", "Meiryo",
+    "Malgun Gothic", system-ui, sans-serif;
+}
+
+:root:lang(ko) {
+  --mimi-ui-font: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text",
+    "Segoe UI", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans CJK KR",
+    "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Hiragino Sans",
+    "Yu Gothic UI", "Meiryo", system-ui, sans-serif;
+}
+
+:root:lang(th) {
+  --mimi-ui-font: -apple-system, BlinkMacSystemFont, "Thonburi",
+    "Leelawadee UI", "Tahoma", "Noto Sans Thai", "Segoe UI Variable Text",
+    "Segoe UI", system-ui, sans-serif;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: transparent;
+  overflow: hidden;
+  -webkit-user-select: none;
+  user-select: none;
+  cursor: default;
+}
+
+/* Shared click affordance; component-specific disabled, busy, and resize
+   cursors stay authoritative. Text fields and range inputs keep native cursors. */
+:where(
+  button,
+  a[href],
+  summary,
+  select,
+  [role="button"],
+  [role="switch"],
+  [role="option"],
+  [role="tab"],
+  input[type="button"],
+  input[type="submit"],
+  input[type="reset"],
+  input[type="checkbox"],
+  input[type="radio"],
+  input[type="color"]
+):where(:not(:disabled):not([disabled]):not([aria-disabled="true"]):not([aria-busy="true"])) {
+  cursor: pointer;
+}
+
+/* Settings window gets an opaque background instead. */
+body.settings-body {
+  background: #0b0b0b;
+}
+
+/* Overlay collapse/expand cross-fade, synchronized with native geometry. */
+@keyframes overlay-enter-collapsed {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes overlay-enter-expanded {
+  from {
+    opacity: 0;
+    transform: scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.overlay-swap-collapsed {
+  animation: overlay-enter-collapsed 180ms ease-in-out;
+}
+
+.overlay-swap-expanded {
+  animation: overlay-enter-expanded 180ms ease-in-out;
+}
+
+/* Keep letters fully visible. A new sentence settles by position only;
+   revisions update the same text node without fading it out and back in. */
+@keyframes subtitle-block-enter {
+  from {
+    transform: translateY(2px);
+  }
+  to {
+    transform: translateY(0);
+  }
+}
+
+.subtitle-block {
+  animation: subtitle-block-enter 140ms ease-out;
+}
+
+/* Motion is resolved in JavaScript: the system's reduce-motion preference
+   unless the user picked an explicit value. Off means the surfaces keep every
+   state change but drop all decoration, so the overlay stays readable. */
+.motion-reduced .subtitle-block,
+.motion-reduced .subtitle-lane,
+.motion-reduced .subtitle-timestamp,
+.motion-reduced .overlay-swap-collapsed,
+.motion-reduced .overlay-swap-expanded {
+  animation: none !important;
+}
+
+.motion-reduced .subtitle-block {
+  transition: none;
+}
+
+/* Aging is a state change, not a decoration: glide between steps instead of
+   stepping in one frame, unless motion is off. */
+.subtitle-block {
+  transition: opacity 260ms ease;
+}
+
+/* A committed sentence replaces the live row it was already visible as; the
+   timestamp is the only new thing in that frame, so it fades in quietly. */
+@keyframes subtitle-timestamp-enter {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.subtitle-timestamp {
+  animation: subtitle-timestamp-enter 200ms ease-out;
+}
+
+/* Settings chrome belongs to no caption surface: it always yields to the
+   system preference. */
+@media (prefers-reduced-motion: reduce) {
+  .settings-panel {
+    animation: none;
+  }
+}
+
+/* Optional sentence boundaries remain quiet beside the subtitle text. */
+.subtitle-separator {
+  background: rgba(255,255,255,0.34);
+  border-radius: 1px;
+}
+
+.pulse { position: relative; }
+.pulse__ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  transform-origin: center;
+  transform: scale(calc(0.36 + var(--ring-index) * 0.16));
+  opacity: calc(0.24 - var(--ring-index) * 0.065);
+  transition: border-color 300ms ease;
+}
+.pulse__dot {
+  position: absolute;
+  left: 50%; top: 50%;
+  border-radius: 50%;
+  opacity: 0.8;
+  transition: background-color 300ms ease, box-shadow 300ms ease;
+}
+@keyframes phase-halo {
+  0%, 100% { transform: scale(0.56); opacity: 0.16; }
+  50% { transform: scale(0.65); opacity: 0.3; }
+}
+@keyframes phase-release {
+  0% { transform: scale(0.32); opacity: 0.32; }
+  70% { opacity: 0.08; }
+  100% { transform: scale(1); opacity: 0; }
+}
+@keyframes phase-orbit {
+  from { transform: scale(0.68) rotate(0deg); }
+  to { transform: scale(0.68) rotate(360deg); }
+}
+@keyframes phase-dot {
+  0%, 100% { opacity: 0.65; }
+  50% { opacity: 0.9; }
+}
+.pulse--listening .pulse__ring:not(:first-child),
+.pulse--connecting .pulse__ring:not(:first-child),
+.pulse--translating .pulse__ring:nth-child(3) { visibility: hidden; }
+.pulse--listening.pulse--active .pulse__ring:first-child {
+  animation: phase-halo var(--phase-period) ease-in-out infinite;
+}
+.pulse--recognizing.pulse--active .pulse__ring {
+  animation: phase-release var(--phase-period) cubic-bezier(0.2, 0.4, 0.5, 1) infinite;
+}
+.pulse--connecting .pulse__ring:first-child,
+.pulse--translating .pulse__ring {
+  border-right-color: transparent !important;
+  border-bottom-color: transparent !important;
+  opacity: 0.38;
+}
+.pulse--connecting.pulse--active .pulse__ring:first-child,
+.pulse--translating.pulse--active .pulse__ring:nth-child(-n+2) {
+  animation: phase-orbit var(--phase-period) linear infinite;
+}
+.pulse--translating .pulse__ring:nth-child(2) { rotate: 180deg; }
+.pulse--translating.pulse--active .pulse__dot {
+  animation: phase-dot var(--phase-period) ease-in-out infinite;
+}
+.pulse--idle .pulse__ring:not(:first-child),
+.pulse--paused .pulse__ring:not(:first-child),
+.pulse--error .pulse__ring:not(:first-child) { visibility: hidden; }
+.pulse--idle .pulse__dot { opacity: 0.5; }
+.pulse--paused .pulse__dot { border-radius: 2px; }
+.pulse--error .pulse__dot { border-radius: 2px; transform: rotate(45deg) scale(0.75); }
+.pulse--still .pulse__ring, .pulse--still .pulse__dot,
+.pulse-off .pulse__ring, .pulse-off .pulse__dot { animation: none !important; transition: none; }
+
+/* Thin, unobtrusive scrollbars for the overlay timeline. */
+.overlay-timeline {
+  outline: none;
+}
+
+.overlay-timeline:focus-visible {
+  outline: 1px solid rgba(255, 255, 255, 0.6);
+  outline-offset: -1px;
+}
+
+@media (forced-colors: active) {
+  .overlay-timeline:focus-visible { outline-color: CanvasText; }
+}
+
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 3px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* Immersive Mode still auto-scrolls to the newest subtitle, but its floating
+   text should not reveal browser chrome over full-screen media. */
+.overlay-timeline--immersive {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.overlay-timeline--immersive::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+
+/* Subtle brightness feedback for interactive controls. */
+button.ux-hover {
+  transition: filter 120ms ease, transform 120ms ease;
+}
+
+button.ux-hover:hover {
+  filter: brightness(1.12);
+}
+
+button.ux-hover:active {
+  filter: brightness(0.94);
+  transform: scale(0.98);
+}
+
+/* Accessible focus ring for keyboard navigation. */
+button:focus-visible,
+select:focus-visible,
+input:focus-visible,
+[role="switch"]:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+
+/* Settings service panel reveal. */
+@keyframes settings-panel-enter {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.settings-panel {
+  animation: settings-panel-enter 160ms ease-out;
+}
+
+/* A custom endpoint's unknown language scope is an essential configuration limit. */
+.recognition-language-notice {
+  color: inherit;
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.overlay-control-panel .recognition-language-notice { padding: 4px 0; }

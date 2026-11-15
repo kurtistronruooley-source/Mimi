@@ -1,0 +1,135 @@
+[package]
+name = "mimi"
+version = "1.3.0"
+description = "Live translated subtitles for anything playing on your Mac or PC."
+authors = ["yuxino <nbsawz@gmail.com>"]
+edition = "2021"
+rust-version = "1.90"
+
+[lib]
+name = "mimi_lib"
+# mimi ships desktop binaries only. The staticlib/cdylib outputs are for
+# Tauri mobile targets and add hundreds of megabytes to local build caches.
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[features]
+default = []
+# Expose the WebView inspector when the signed development launcher opts in.
+devtools = ["tauri/devtools"]
+# Private evidence tooling is excluded from production builds.
+development-debugger = ["mimi-runtime/development-debugger"]
+# Real-service diagnostic Demo only. This is intentionally not enabled by any
+# release profile; it is accepted only with the isolated development identifier.
+real-demo = []
+
+[dependencies]
+ring = "0.17"
+mimi-core = { path = "../shared/mimi-core" }
+mimi-runtime = { path = "../shared/mimi-runtime", features = ["apple-native"] }
+tauri = { version = "2", default-features = false, features = ["wry", "compression", "common-controls-v6", "tray-icon", "image-png", "macos-private-api"] }
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-process = "2.3.1"
+tauri-plugin-updater = "2.11.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "io-util"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots", "url"] }
+futures-util = { version = "0.3", features = ["sink"] }
+# Share the updater's HTTP implementation and existing ring TLS provider.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream", "system-proxy", "socks"] }
+# Reuse reqwest's already-locked native proxy matcher for provider WebSockets.
+hyper-util = { version = "0.1", default-features = false, features = ["client-proxy-system"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+base64 = "0.23"
+uuid = { version = "1", features = ["v4"] }
+keyring = "4"
+keyring-core = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+rubato = "5"
+# Local SpeexDSP linear echo cancellation; wrapped with checked frame sizes.
+aec-rs-sys = "=1.0.0"
+tauri-plugin-dialog = "2"
+time = "0.3"
+tempfile = "3"
+tauri-plugin-clipboard-manager = "2"
+
+[dev-dependencies]
+# Desktop test/debug adapters observe the same shared runtime state.
+mimi-runtime = { path = "../shared/mimi-runtime", features = ["apple-native", "test-support"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cpal = "0.18"
+block2 = "0.6"
+screen-capture-kit = "0.7.1"
+core-media = "0.8"
+core-graphics2 = { version = "0.6", features = ["display"] }
+objc2 = { version = "0.6", features = ["exception"] }
+objc2-app-kit = { version = "0.3", features = ["NSWindow"] }
+objc2-core-audio-types = { version = "0.3", features = ["objc2"] }
+# Already locked through cpal; Core Audio taps avoid ScreenCaptureKit for the
+# system mix on macOS 14.2+. New tap entry points are resolved at runtime.
+objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware", "objc2", "objc2-core-audio-types", "objc2-foundation"] }
+objc2-core-foundation = { version = "0.3", features = ["CFDictionary"] }
+libc = "0.2"
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSString", "NSError", "NSObject", "NSBundle"] }
+dispatch2 = "0.3"
+# Existing transitive library; exact metadata-only login-Keychain lookup.
+security-framework = "3"
+tauri-nspanel = { git = "https://github.com/ahkohd/tauri-nspanel.git", rev = "c9ec2130422200f0863b23dfdad02b133a529b07" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# Direct reference required by the Windows COM implementation macro; already
+# part of the locked windows SDK dependency graph.
+windows-core = "0.61"
+cpal = "0.18"
+windows = { version = "0.61", features = ["Media_Core", "Media_SpeechSynthesis", "Storage_Streams", "Foundation_Collections", "Win32_System_WinRT", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Imaging", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging", "Win32_Networking_WinHttp"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tauri-plugin-single-instance = "2.4.3"
+gtk = "0.18.2"
+libpulse-binding = "2.30.1"
+zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
+secret-service = { version = "5.1", features = ["crypto-rust"] }
+x11-dl = "2.21.0"
+
+# Keep filename/line backtraces without emitting full type and variable debug
+# data for the large desktop dependency graph. Tests inherit this profile.
+[profile.dev]
+debug = "line-tables-only"
+
+# Keep the shipped desktop binary compact. These are the stable-Rust settings
+# recommended by Tauri for production bundles.
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true
+
+# Local QA still exercises optimized, signed installers, while ThinLTO and
+# parallel code generation avoid the public release's expensive size tuning.
+[profile.local-package]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+
+# Signed local bundles embed the frontend like a release, but favor rebuild speed
+# and useful backtraces. Keep these artifacts separate from production output.
+[profile.local-dev]
+inherits = "dev"
+debug = 1
+incremental = true
+
+# CPAL 0.18.1 discards WASAPI's AUDCLNT_BUFFERFLAGS_SILENT marker and can
+# expose undefined packet bytes to input callbacks. Keep an exact local copy
+# with only that packet-source fix until an upstream release contains it.
+[patch.crates-io]
+cpal = { path = "vendor/cpal" }

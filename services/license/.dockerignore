@@ -1,0 +1,5 @@
+node_modules
+dist
+test
+*.sqlite*
+operator-setup.json

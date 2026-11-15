@@ -1,0 +1,34 @@
+{
+  "name": "teacher-cui-authorization",
+  "version": "1.2.6",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.14.0" },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && vite build",
+    "start": "node dist/server/main.js",
+    "test": "tsx --test test/*.check.ts",
+    "bootstrap": "tsx server/operator.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.web.json"
+  },
+  "dependencies": {
+    "@fastify/cookie": "^11.0.2",
+    "@fastify/static": "^10.1.8",
+    "argon2": "^0.44.0",
+    "better-sqlite3": "^12.4.1",
+    "fastify": "^5.6.1",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^22.19.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^5.1.1",
+    "tsx": "^4.20.6",
+    "typescript": "~5.9.3",
+    "vite": "^7.2.4"
+  },
+  "overrides": { "glob": "^14.0.3", "minimatch": "^11.0.4" }
+}

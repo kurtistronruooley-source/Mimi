@@ -1,0 +1,42 @@
+.account-login { min-height: 100vh; width: 100%; display: grid; place-items: center; padding: 32px 24px; box-sizing: border-box; background: #f5f5f5; color: #171717; font: 14px/1.6 var(--mimi-ui-font); }
+.account-form { width: min(100%, 370px); }
+.account-mark { background: #171717; color: #4fd1c5; width: 46px; height: 46px; display: grid; place-items: center; font-size: 18px; font-weight: 650; border-radius: 10px; margin-bottom: 24px; }
+.account-form h1 { font-size: 24px; line-height: 1.4; font-weight: 650; margin: 0 0 8px; }
+.account-product { color: #737373; margin: 0 0 30px; }
+.account-form label, .account-panel label { display: grid; gap: 6px; margin-bottom: 18px; }
+.account-form input:not([type=checkbox]), .account-panel input { box-sizing: border-box; width: 100%; min-height: 40px; border: 1px solid #d4d4d4; border-radius: 6px; background: #fff; color: #171717; padding: 8px 10px; font: inherit; }
+.account-form button, .account-panel button, .account-overlay-prompt button { cursor: pointer; border: 1px solid #d4d4d4; border-radius: 6px; background: #fff; color: #171717; padding: 8px 14px; min-height: 36px; font: inherit; }
+.account-form button:disabled, .account-panel button:disabled { cursor: wait; opacity: .6; }
+.account-form .account-primary, .account-panel .account-primary { background: #171717; border-color: #171717; color: white; }
+.account-submit { width: 100%; margin-top: 6px; }
+.account-form .account-remember { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.account-remember input { accent-color: #171717; cursor: pointer; }
+.account-error { color: #b42318; font-size: 14px; margin: 14px 0; overflow-wrap: anywhere; }
+.account-support { color: #737373; margin-top: 24px; }
+.account-takeover { border-top: 1px solid #e5e5e5; padding-top: 18px; }
+.account-takeover h2, .account-panel h2 { font-size: 16px; font-weight: 600; margin: 0 0 14px; }
+.account-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+.account-panel { border-bottom: 1px solid #e5e5e5; padding-bottom: 24px; margin-bottom: 24px; }
+.account-panel dl { display: grid; gap: 12px; margin-bottom: 20px; }
+.account-panel dl div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; }
+.account-panel dt { color: #737373; } .account-panel dd { margin: 0; overflow-wrap: anywhere; }
+.account-password-form { margin-top: 24px; max-width: 380px; }
+.account-update { border-top: 1px solid #d4d4d4; padding: 20px 0; margin: 18px 0; }
+.account-update h2 { font-size: 16px; font-weight: 600; }
+.account-update-progress { display: grid; gap: 8px; margin: 16px 0; font-variant-numeric: tabular-nums; }
+.account-update-progress > div { display: flex; justify-content: space-between; gap: 12px; }
+.account-update-progress progress { display: block; width: 100%; height: 10px; border: 0; border-radius: 4px; overflow: hidden; accent-color: #737373; }
+.account-update-progress progress::-webkit-progress-bar { background: #e5e5e5; }
+.account-update-progress progress::-webkit-progress-value { background: #737373; }
+.account-update-progress progress::-moz-progress-bar { background: #737373; }
+.account-connection { position: fixed; z-index: 200; bottom: 8px; left: 8px; right: 8px; background: #fff8e6; color: #714b00; padding: 8px 12px; border: 1px solid #e7c884; border-radius: 6px; font: 13px/1.5 var(--mimi-ui-font); }
+.account-overlay-prompt { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 12px; padding: 10px; color: white; font: 14px/1.5 var(--mimi-ui-font); background: #171717; }
+.account-form :focus-visible, .account-panel :focus-visible { outline: 2px solid #171717; outline-offset: 3px; }
+.account-quota { margin: 18px 0; padding: 16px 0; border-top: 1px solid #e5e5e5; border-bottom: 1px solid #e5e5e5; font-size: 14px; }
+.account-quota-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.account-quota h3 { font-size: 16px; font-weight: 500; margin: 0; }
+.account-quota h3 strong { font-variant-numeric: tabular-nums; font-weight: 650; }
+.account-quota p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 12px 0; }
+.account-quota-rule { display: block; margin-top: 12px; color: #737373; }
+.account-notice { margin-top: 16px; border-left: 3px solid #737373; padding-left: 12px; }
+.quota-compact { margin-left: 10px; font-size: 12px; font-weight: 400; font-variant-numeric: tabular-nums; }

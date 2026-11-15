@@ -1,0 +1,45 @@
+<resources>
+    <string name="settings_heading">Settings</string>
+    <string name="settings_language_chinese" translatable="false">简体中文</string>
+    <string name="settings_language_traditional" translatable="false">繁體中文</string>
+    <string name="settings_language_german" translatable="false">Deutsch</string>
+    <string name="settings_language_french" translatable="false">Français</string>
+    <string name="settings_language_thai" translatable="false">ภาษาไทย</string>
+    <string name="settings_interface_language">Interface language</string>
+    <string name="settings_language_system">Follow system</string>
+    <string name="settings_language_failed">Could not change the interface language. Try again.</string>
+    <string name="settings_back">Back</string>
+    <string name="settings_advanced">Advanced settings</string>
+    <string name="settings_font">Caption size</string>
+    <string name="settings_color">Caption color</string>
+    <string name="settings_opacity">Caption opacity</string>
+    <string name="settings_background">Background opacity</string>
+    <string name="settings_immersive">Immersive captions</string>
+    <string name="settings_immersive_help">Text only, leaving video controls accessible. Changes apply immediately. Exit beside the captions, or turn this off on Home.</string>
+    <string name="settings_history">Keep caption history</string>
+    <string name="settings_history_help">Off by default. History stays only for this session and clears when disabled or stopped.</string>
+    <string name="settings_reset">Reset caption position</string>
+    <string name="settings_reset_done">Restored to bottom center</string>
+    <string name="settings_save">Save service settings</string>
+    <string name="settings_saved">Saved</string>
+    <string name="settings_font_value">%1$d sp</string>
+    <string name="settings_percent_value">%1$d%%</string>
+    <string name="settings_history_off">Off</string>
+    <string name="settings_history_value">%1$d lines</string>
+    <string name="settings_color_white">White (default)</string>
+    <string name="settings_color_teal">Teal</string>
+    <string name="settings_color_yellow">Yellow</string>
+    <string name="settings_color_green">Green</string>
+    <string name="settings_color_pink">Pink</string>
+    <string name="settings_advanced_collapse">Collapse advanced settings</string>
+    <string name="settings_display_mode">Display</string>
+    <string name="display_translation">Translation only</string>
+    <string name="display_original">Original only</string>
+    <string name="display_bilingual">Original + translation</string>
+    <string name="settings_width">Caption width</string>
+    <string name="overlay_drag">Drag captions</string>
+    <string name="overlay_resize">Resize captions</string>
+    <string name="stopping_capture">Stopping captions…</string>
+    <string name="service_stop_failed">Could not stop captions. Try again.</string>
+    <string name="settings_display_mode_help">Changes only what is shown. Recognition and translation continue with the selected service.</string>
+</resources>

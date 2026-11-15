@@ -1,0 +1,16 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Shared baseline capability for mimi windows.",
+  "windows": [
+    "settings",
+    "overlay",
+    "overlay-control",
+    "classroom"
+  ],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "app-bootstrap"
+  ]
+}

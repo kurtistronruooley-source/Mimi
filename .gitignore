@@ -1,0 +1,21 @@
+dist/
+work/
+.DS_Store
+.env
+.env.*
+!**/.env.example
+node_modules/
+.npm-cache/
+src-tauri/target/
+shared/**/target/
+src-tauri/gen/
+.cargo-home/
+dsh-blue-whale-maid/
+osu/
+scripts/updater-signature-verifier/target/
+# Teacher Cui private build material and distributables (never commit).
+.private/
+delivery/
+.playwright-cli/
+output/
+__pycache__/

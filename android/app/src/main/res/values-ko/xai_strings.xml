@@ -1,0 +1,11 @@
+<resources>
+    <string name="xai_mode">인식 및 번역</string>
+    <string name="xai_asr_mt">스트리밍 인식 + 텍스트 번역</string>
+    <string name="xai_voice">Grok Voice</string>
+    <string name="xai_help">스트리밍 인식은 아래의 모든 텍스트 번역 서비스와 조합할 수 있습니다. Grok Voice는 말이 멈춘 뒤 구간별로 번역합니다.</string>
+    <string name="xai_check_speech">음성 인식 확인</string>
+    <string name="translation_xai">xAI Grok</string>
+    <string name="translation_help_xai">Grok 텍스트 모델을 선택하고 번역용 xAI API Key를 별도로 입력하세요. 지원하는 모든 음성 인식 서비스와 조합할 수 있습니다.</string>
+    <string name="translation_help_xai_original">인식된 원문만 표시하며 텍스트 번역 서비스를 호출하지 않습니다.</string>
+    <string name="translation_xai_original">xAI (원문만)</string>
+</resources>

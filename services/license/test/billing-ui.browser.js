@@ -1,0 +1,42 @@
+// Only the disposable localhost preview; no production account mutations.
+async page => {
+  if (!page.url().startsWith('http://127.0.0.1:18461/')) throw new Error('Disposable preview only');
+  const check=(ok,label)=>{if(!ok)throw new Error(label)};
+  await page.goto('http://127.0.0.1:18461/preview');
+  await page.getByRole('button',{name:'student-02',exact:true}).click();
+  const panel=page.getByRole('region',{name:'周期计费',exact:true});
+  await panel.getByText('¥18.00/小时 · ¥9.00',{exact:true}).waitFor();
+  await panel.getByRole('button',{name:'设置模式与单价',exact:true}).click();
+  const editor=page.getByRole('dialog',{name:'计费设置',exact:true});
+  await editor.getByRole('textbox',{name:'下期单价（人民币/小时）',exact:true}).fill('25.50');
+  await editor.getByRole('textbox',{name:'新周期名称',exact:true}).fill('本月新一期');
+  await page.clock.install();await page.clock.runFor(31_000);await page.clock.resume();
+  check(await editor.getByRole('textbox',{name:'下期单价（人民币/小时）',exact:true}).inputValue()==='25.50','Poll must preserve price draft');
+  await editor.getByRole('button',{name:'确认设置…',exact:true}).click();
+  const confirm=page.getByRole('dialog',{name:'确认修改计费设置',exact:true});
+  await confirm.getByText('账号：student-02',{exact:true}).waitFor();
+  await confirm.getByRole('button',{name:'确认执行',exact:true}).click();
+  await confirm.waitFor({state:'detached'});
+  await panel.getByText('¥25.50/小时',{exact:true}).waitFor();
+  check(await panel.getByText('¥18.00/小时 · ¥9.00',{exact:true}).count()===1,'Current price must stay fixed');
+  await panel.getByRole('button',{name:'设置模式与单价',exact:true}).click();
+  await editor.getByRole('textbox',{name:'新周期名称',exact:true}).fill('下一期');
+  await editor.getByRole('button',{name:'归档并新开一期…',exact:true}).click();
+  const reset=page.getByRole('dialog',{name:'再次确认重置计费',exact:true});
+  await reset.getByText('账号：student-02',{exact:true}).waitFor();
+  await page.setViewportSize({width:1100,height:850});
+  await page.screenshot({path:'output/playwright/teacher-cui-billing-confirm.png',fullPage:true});
+  await reset.getByRole('button',{name:'取消',exact:true}).click();
+  await editor.waitFor();
+  await editor.getByRole('button',{name:'归档并新开一期…',exact:true}).click();
+  await reset.getByRole('button',{name:'确认执行',exact:true}).click();await reset.waitFor({state:'detached'});
+  await panel.getByText('¥25.50/小时 · ¥0.00',{exact:true}).waitFor();
+  await panel.getByText('历史周期（最近100期）',{exact:true}).click();
+  check((await panel.locator('tbody').textContent()).includes('¥9.00'),'Archived amount must remain');
+  await page.setViewportSize({width:560,height:850});
+  await panel.scrollIntoViewIfNeeded();
+  const dialog=page.getByRole('dialog',{name:'账号信息控制面板',exact:true});
+  check(await dialog.evaluate(e=>e.scrollWidth<=e.clientWidth+1),'Narrow dialog must not overflow');
+  await page.screenshot({path:'output/playwright/teacher-cui-billing-narrow.png',fullPage:true});
+  return {passed:true,checks:['poll draft','fixed price','second confirmation','cancel','reset','archive','narrow layout']};
+}

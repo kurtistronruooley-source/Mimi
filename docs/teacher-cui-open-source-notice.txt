@@ -1,0 +1,18 @@
+Teacher Cui老师陪跑学员定制实时翻译助手
+Open-source notices / 开源许可说明
+
+This customized desktop application is based on Mimi v1.6.14.
+The original author's copyright and MIT license are retained in the accompanying
+LICENSE file. Third-party notices are in THIRD_PARTY_NOTICES.md. These notices
+are part of the distribution and must be preserved when redistributing it.
+
+本软件基于 Mimi v1.6.14 定制。原作者版权及完整 MIT 许可见安装目录 LICENSE，
+第三方组件声明见 THIRD_PARTY_NOTICES.md。分发本软件时须保留这些文件。
+主界面不展示上游版本提示或 GitHub 反馈入口，不表示移除原作者版权或许可义务。
+
+Teacher Cui's account authorization is independent of the open-source license.
+It does not imply endorsement by Mimi's original author. Customer audio goes
+directly to the selected translation provider and may incur provider charges.
+
+Teacher Cui 的账号使用授权独立于开源许可，不代表原作者为定制服务背书。
+客户所选音源直接发送至翻译服务商，可能产生相应费用。

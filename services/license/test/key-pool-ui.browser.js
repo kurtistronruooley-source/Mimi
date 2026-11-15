@@ -1,0 +1,56 @@
+async page => {
+  const check = (condition, message) => { if (!condition) throw new Error(message); };
+  if (!page.url().startsWith('http://127.0.0.1:18461/')) throw new Error('Disposable preview only');
+  await page.goto('http://127.0.0.1:18461/preview');
+  const loaded = page.waitForResponse(response => response.url().endsWith('/api/v1/admin/keys') && response.request().method() === 'GET');
+  await page.getByRole('button', { name: '翻译 Key 池', exact: true }).click();
+  await loaded;
+  await page.waitForFunction(() => document.querySelector('.key-row') || document.querySelector('.key-empty'));
+  if (await page.getByRole('button', { name: '界面回归配置', exact: true }).count()) {
+    await page.getByRole('button', { name: '删除', exact: true }).click();
+    await page.getByRole('dialog', { name: '删除 Key', exact: true }).getByRole('button', { name: '确认', exact: true }).click();
+    await page.getByRole('dialog').waitFor({ state: 'detached' });
+  }
+  await page.getByRole('button', { name: '添加 Key', exact: true }).first().click();
+  const dialog = page.getByRole('dialog', { name: '添加 Key', exact: true });
+  await dialog.getByRole('textbox', { name: '名称', exact: true }).fill('界面回归配置');
+  await dialog.getByLabel('API Key', { exact: true }).fill('sk-ui-regression-not-a-real-provider-key');
+  await dialog.getByLabel('北京业务空间 ID', { exact: true }).fill('ws-ui-regression');
+  await dialog.getByRole('button', { name: '保存', exact: true }).click();
+  await dialog.waitFor({ state: 'detached' });
+  await page.getByRole('button', { name: '界面回归配置', exact: true }).waitFor();
+  check(!(await page.locator('main').innerText()).includes('sk-ui-regression'), 'List must not reveal secret');
+  const hints = page.locator('.key-row .key-credential-hints');
+  check((await hints.innerText()).includes('sk-ui-regr••••••••-key'), 'List must identify the masked Key');
+  check((await hints.innerText()).includes('ws-ui-••••••••sion'), 'List must identify the paired masked workspace');
+  await page.getByRole('button', { name: '编辑', exact: true }).click();
+  const edit = page.getByRole('dialog', { name: '编辑 Key 配置', exact: true });
+  check(await edit.locator('.key-credential-hints').isVisible(), 'Editor must identify the current masked pair');
+  check(await edit.getByLabel('API Key', { exact: true }).count() === 0, 'Old credential must not be loaded into editor');
+  await edit.getByLabel('替换凭据，下次登录生效', { exact: true }).check();
+  check(await edit.getByLabel('API Key', { exact: true }).inputValue() === '', 'Replacement must be blank');
+  await edit.getByLabel('API Key', { exact: true }).fill('sk-ui-regression-replacement-only');
+  await edit.getByLabel('北京业务空间 ID', { exact: true }).fill('ws-ui-replacement');
+  await page.clock.install(); await page.clock.runFor(30_100); await page.clock.resume();
+  check(await edit.getByRole('textbox', { name: '名称', exact: true }).inputValue() === '界面回归配置', 'Polling must preserve editor');
+  await edit.getByRole('combobox', { name: '分配状态', exact: true }).selectOption('off');
+  await edit.getByRole('button', { name: '保存', exact: true }).click();
+  await edit.waitFor({ state: 'detached' });
+  await page.getByText('暂停分配', { exact: true }).waitFor();
+  await page.getByRole('button', { name: '占用详情', exact: true }).click();
+  await page.getByRole('dialog').waitFor(); await page.keyboard.press('Escape');
+  await page.setViewportSize({ width: 1280, height: 850 });
+  check(await page.locator('.key-list').evaluate(element => element.scrollWidth <= element.clientWidth), 'Key list must not scroll horizontally');
+  await page.screenshot({ path: 'output/playwright/teacher-cui-1.2-key-pool.png', fullPage: true });
+  await page.setViewportSize({ width: 520, height: 820 });
+  await page.getByRole('button', { name: '编辑', exact: true }).click();
+  check(await page.getByRole('dialog').isVisible(), 'Narrow editor must be reachable');
+  await page.screenshot({ path: 'output/playwright/teacher-cui-1.2-key-pool-narrow.png', fullPage: true });
+  await page.keyboard.press('Escape'); await page.setViewportSize({ width: 1280, height: 850 });
+  await page.getByRole('button', { name: '删除', exact: true }).click();
+  const remove = page.getByRole('dialog', { name: '删除 Key', exact: true });
+  await remove.getByRole('button', { name: '确认', exact: true }).click();
+  await remove.waitFor({ state: 'detached' });
+  await page.getByRole('heading', { name: '添加第一组翻译凭据', exact: true }).waitFor();
+  return 'Key pool UI: add, masked list, blank replacement, polling, pause, modal, narrow, delete passed';
+}

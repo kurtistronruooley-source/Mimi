@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "overlay-speech-window",
+  "description": "Region-clipped speech buttons only.",
+  "windows": ["overlay-speech"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten", "app-overlay-speech"]
+}

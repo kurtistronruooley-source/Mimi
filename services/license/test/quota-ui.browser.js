@@ -1,0 +1,32 @@
+async page => {
+  if (!page.url().startsWith('http://127.0.0.1:18461/')) throw new Error('Disposable preview only');
+  await page.goto('http://127.0.0.1:18461/preview');
+  await page.getByRole('button', { name: 'student-01', exact: true }).click();
+  await page.getByRole('dialog', { name: '账号信息控制面板', exact: true }).waitFor();
+  await page.getByRole('button', { name: '每日额度与通知', exact: true }).click();
+  const editor = page.getByRole('dialog', { name: '每日额度与通知', exact: true });
+  await editor.getByRole('spinbutton', { name: '每日翻译额度（分钟）', exact: true }).fill('90');
+  await editor.getByRole('textbox', { name: '客户端时长说明', exact: true }).fill('由于模型费用昂贵，每日额度可由老师调整。');
+  await editor.getByRole('textbox', { name: '账号通知', exact: true }).fill('本周课程时长已延长。');
+  await page.setViewportSize({ width: 1280, height: 850 });
+  await page.screenshot({ path: 'output/playwright/teacher-cui-quota-editor.png', fullPage: true });
+  await editor.getByRole('button', { name: '确认', exact: true }).click();
+  await editor.waitFor({ state: 'hidden' });
+  await page.getByRole('dialog', { name: '账号信息控制面板', exact: true }).getByText('90 分钟', { exact: true }).waitFor();
+  await page.getByRole('button', { name: '每日额度与通知', exact: true }).click();
+  const reopened = page.getByRole('dialog', { name: '每日额度与通知', exact: true });
+  if (await reopened.getByRole('textbox', { name: '账号通知', exact: true }).inputValue() !== '本周课程时长已延长。') throw new Error('Notice not persisted');
+  await page.setViewportSize({ width: 520, height: 850 });
+  await page.screenshot({ path: 'output/playwright/teacher-cui-quota-editor-narrow.png', fullPage: true });
+  if (!await reopened.getByRole('button', { name: '确认', exact: true }).isVisible()) throw new Error('Narrow save not visible');
+  await page.goto('http://127.0.0.1:1420/scripts/fixtures/teacher-cui-quota.html');
+  await page.getByRole('region', { name: '每日翻译额度', exact: true }).waitFor();
+  await page.getByText('今日剩余 45分00秒', { exact: true }).first().waitFor();
+  await page.setViewportSize({ width: 780, height: 900 });
+  await page.screenshot({ path: 'output/playwright/teacher-cui-client-quota.png', fullPage: true });
+  await page.goto('http://127.0.0.1:1420/scripts/fixtures/teacher-cui-quota.html?exhausted=1');
+  await page.getByText('今日时长已用完，请等待零点重置或联系管理员调整额度。', { exact: true }).waitFor();
+  await page.setViewportSize({ width: 420, height: 900 });
+  await page.screenshot({ path: 'output/playwright/teacher-cui-client-quota-exhausted.png', fullPage: true });
+  return 'Quota editor saves limit/copy/notification; reopening and narrow layout; client actual components show remaining and exhaustion.';
+}

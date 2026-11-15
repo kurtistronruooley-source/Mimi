@@ -1,0 +1,14 @@
+<!doctype html><html lang="zh-CN"><meta charset="UTF-8"><title>课堂流式生成预览</title>
+<body style="margin:0;background:#101215"><div id="root" style="width:min(480px,100vw);height:100vh;margin:auto"></div><script type="module">
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import { ClassroomWindow } from '/src/windows/classroom/ClassroomWindow.tsx';
+import { EMPTY_CLASSROOM, CLASSROOM_SECTIONS } from '/src/lib/classroom.ts';
+import '/src/index.css';
+const mode=new URLSearchParams(location.search).get('mode')??'stream';
+const paragraph={text:{zh:'今天我们一起练习了在咖啡店点单。你把“一个茶”调整成了“一杯茶”，随后尝试把饮品、温度和口味连成完整的订单。下次我们可以把这个表达迁移到餐厅，先用提示卡练习，再尝试独立完成。',en:'Today we practised ordering in a café. You changed “一个茶” to “一杯茶”, and then tried putting your drink, temperature and taste together in one complete order. Next time, we can take this pattern into a restaurant: first with a prompt card, then by trying the whole order independently.'},evidence:[],kind:'suggestion'};
+const sections=CLASSROOM_SECTIONS.map(s=>({id:s.id,items:[paragraph,paragraph]}));
+const time=Date.now();
+const view={...EMPTY_CLASSROOM,current:{id:'preview',title:'咖啡店点单 · 界面样例',startedAt:time-1800000,endedAt:time,count:83,roles:{system:'student',microphone:'tutor'},deadline:time+180000,auto:false,fired:false,incomplete:false,storageError:false,expiredReminder:false,firstAt:time-1800000,lastAt:time,report:mode==='error'?{from:time-1800000,through:time,generatedAt:time,partial:false,chunked:false,references:[],report:{sections,studentPlan:[paragraph]}}:null},job:{...EMPTY_CLASSROOM.job,lessonId:'preview',phase:mode==='error'?'error':mode==='retry'?'retrying':'analyzing',step:1,steps:1,attempt:1,retryIn:2,error:mode==='error'?'lesson_invalid_evidence':null,diagnosticId:'f03e5b16-bcdc-4fd2-b065-27c7c9f6de58',preview:mode==='stream'?sections.slice(0,2):[]}};
+createRoot(document.getElementById('root')).render(React.createElement(ClassroomWindow,{preview:view}));
+</script></body></html>

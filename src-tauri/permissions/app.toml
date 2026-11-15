@@ -1,0 +1,149 @@
+[[permission]]
+identifier = "app-bootstrap"
+description = "Allows every bundled window to hydrate public settings and session snapshots."
+commands.allow = [
+  "classroom_open",
+  "speech_stop",
+  "authorization_status",
+  "app_open_audio_privacy_settings",
+  "settings_get",
+  "session_get_state",
+  "app_desktop_shortcut_commands",
+  "app_ui_test_frontend_ready",
+  "development_debug_observe",
+  "development_debug_flush_ack",
+]
+
+[[permission]]
+identifier = "app-classroom"
+description = "Account-guarded classroom records and analysis; never provider credential reveal."
+commands.allow = ["classroom_view", "classroom_command", "classroom_evidence", "app_show_settings"]
+
+[[permission]]
+identifier = "app-settings"
+description = "Allows the settings window to manage the live-subtitle session, preferences, profiles, updater fixture mode, and fixed release and provider setup pages."
+commands.allow = [
+  "authorization_login",
+  "speech_voices",
+  "speech_play",
+  "speech_play_text",
+  "authorization_saved_password_status",
+  "authorization_forget_password",
+  "authorization_takeover",
+  "authorization_logout",
+  "authorization_change_password",
+  "authorization_download_update",
+  "authorization_install_update",
+  "settings_save",
+  "installed_font_families",
+  "get_apple_speech_support",
+  "prepare_apple_speech_language",
+  "get_apple_translation_support",
+  "get_apple_translation_status",
+  "prepare_apple_translation_languages",
+  "app_quit",
+  "windows_audio_status",
+  "audio_applications",
+  "audio_census",
+  "support_diagnostics",
+  "development_debug_snapshot",
+  "development_debug_start",
+  "development_debug_stop",
+  "development_debug_export",
+  "development_debug_audio",
+  "development_debug_replay",
+  "development_debug_cases",
+  "development_debug_open_case",
+  "development_debug_private_events",
+  "development_debug_trace_events",
+  "capture_status",
+  "app_is_ui_test",
+  "app_is_portable",
+  "app_is_linux_package",
+  "session_archive_state",
+  "session_transcript_page",
+  "session_history_list",
+  "session_history_page",
+  "session_history_audio",
+  "session_archive_audio",
+  "session_history_delete",
+  "session_history_rename",
+  "session_archive_clear",
+  "session_export",
+  "app_open_releases",
+  "open_tencent_setup_page",
+  "open_alibaba_setup_page",
+  "open_text_translation_setup_page",
+  "open_service_setup_page",
+  "profile_create",
+  "profile_duplicate",
+  "profile_update",
+  "profile_select",
+  "profile_delete",
+  "profile_save_credentials",
+  "profile_test_connection",
+  "profile_delete_api_key",
+  "profile_reveal_credential",
+  "profile_credential_editor_state",
+  "session_start",
+  "session_stop",
+  "session_toggle_paused",
+  "session_switch_source_language",
+  "session_switch_target_language",
+  "session_switch_audio_input",
+  "session_switch_system_audio_target",
+  "overlay_set_locked",
+]
+
+[[permission]]
+identifier = "app-overlay"
+description = "Allows the subtitle overlay to control its own presentation and active session."
+commands.allow = [
+  "speech_layer_begin",
+  "speech_layer_report",
+  "session_start",
+  "session_stop",
+  "session_toggle_paused",
+  "session_clear_subtitles",
+  "speech_play",
+  "speech_play_text",
+  "settings_save",
+  "overlay_set_collapsed",
+  "overlay_set_locked",
+  "overlay_set_pointer_cursor",
+  "overlay_move_start",
+  "app_show_settings",
+  "resize_start",
+  "resize_move",
+  "resize_end",
+]
+
+[[permission]]
+identifier = "app-overlay-speech"
+description = "Button-only companion: opaque caption references and geometry, no settings or credentials."
+commands.allow = ["speech_layer_ready", "speech_layer_commit", "speech_layer_error", "speech_play", "speech_play_text"]
+
+[[permission]]
+identifier = "app-overlay-control"
+description = "Allows the overlay control island to retry failed sessions, change live options, manage its panel and move its parent subtitle window."
+commands.allow = [
+  "profile_select",
+  "session_start",
+  "capture_status",
+  "audio_applications",
+  "session_switch_audio_input",
+  "session_switch_system_audio_target",
+  "session_switch_source_language",
+  "session_switch_target_language",
+  "session_switch_translation_mode",
+  "settings_save",
+  "overlay_set_locked",
+  "app_show_settings",
+  "overlay_popover_toggle",
+  "overlay_popover_hide",
+  "overlay_control_state",
+  "overlay_control_set_popup_bounds",
+  "overlay_control_set_panel_height",
+  "overlay_control_set_island_width",
+  "overlay_move_start",
+]

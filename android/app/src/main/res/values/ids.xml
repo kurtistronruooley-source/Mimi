@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="back" type="id" />
+    <item name="appearance_panel" type="id" />
+    <item name="overlay_height" type="id" />
+    <item name="overlay_height_value" type="id" />
+    <item name="caption_alignment" type="id" />
+    <item name="subtitle_dividers" type="id" />
+    <item name="subtitle_timestamps" type="id" />
+</resources>

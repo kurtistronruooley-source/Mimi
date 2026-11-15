@@ -1,0 +1,68 @@
+.overlay-control-button {
+  width: 24px;
+  height: 24px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 8px;
+  padding: 0;
+  background: rgba(0, 0, 0, 0.38);
+  color: rgba(255, 255, 255, 0.82);
+  font-size: 10px;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.overlay-control-button:hover:not(:disabled),
+.overlay-control-button[data-hovered="true"]:not(:disabled) {
+  border-color: rgba(255, 255, 255, 0.4);
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+}
+
+.overlay-control-button:active:not(:disabled) {
+  border-color: rgba(255, 255, 255, 0.5);
+  background: rgba(255, 255, 255, 0.24);
+}
+
+.overlay-control-button[data-active="true"] {
+  border-color: #2dd4bf;
+  background: rgba(45, 212, 191, 0.24);
+  color: #2dd4bf;
+}
+
+.overlay-control-button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.overlay-control-button[aria-busy="true"] {
+  cursor: progress;
+  opacity: 1;
+  border-color: rgba(255, 255, 255, 0.3);
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.overlay-control-button__busy {
+  box-sizing: border-box;
+  width: 10px;
+  height: 10px;
+  border: 1.5px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: overlay-control-busy 800ms linear infinite;
+}
+
+@keyframes overlay-control-busy {
+  to { transform: rotate(360deg); }
+}
+
+.motion-reduced .overlay-control-button__busy {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .overlay-control-button__busy { animation: none; }
+}
+.overlay-control-button:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: 2px;
+}

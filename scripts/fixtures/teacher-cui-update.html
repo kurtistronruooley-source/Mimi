@@ -1,0 +1,14 @@
+<!doctype html><html lang="zh-CN"><meta charset="UTF-8"><title>下载进度界面预览</title>
+<body><main style="max-width:460px;padding:24px;margin:auto"><p>仅界面预览，不下载安装、不采音</p><div id="root" class="account-panel"></div></main><script type="module">
+window.__TAURI_INTERNALS__ = { transformCallback: () => 1, unregisterCallback: () => {}, invoke: async (_command, args) => {
+  const verifying = new URLSearchParams(location.search).has('verify');
+  args.onProgress.onmessage({ downloaded: verifying ? 4194304 : 2097152, total: 4194304, phase: verifying ? 'verifying' : 'downloading' });
+  return new Promise(() => {});
+} };
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import { ClientUpdate } from '/src/windows/account/ClientUpdate.tsx';
+import '/src/index.css';
+import '/src/windows/account/account.css';
+createRoot(document.getElementById('root')).render(React.createElement(ClientUpdate, { update: { version: '1.2.4', sha256: 'a'.repeat(64), bytes: 4194304, required: false } }));
+</script></body></html>

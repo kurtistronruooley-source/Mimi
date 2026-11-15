@@ -1,0 +1,23 @@
+<!doctype html><html lang="zh-CN"><meta charset="UTF-8"><title>同声传译配置显示预览</title>
+<body><main id="root"></main><script type="module">
+// Actual panel, local presentation only: no native IPC, login or capture.
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import { useStore } from '/src/lib/store.ts';
+import { setStoredUiLanguage } from '/src/lib/i18n.ts';
+import { OverlayControlPanel } from '/src/windows/overlay-control/OverlayControlPanel.tsx';
+import { overlayControlPanelModel } from '/src/windows/overlay-control/overlayControlModel.ts';
+import '/src/index.css';
+import '/src/windows/overlay-control/overlay-control.css';
+setStoredUiLanguage('zh-CN');
+document.documentElement.dataset.theme = 'dark';
+const settings = { ...useStore.getState().settings, sourceLanguage: 'auto', targetLanguage: 'zh',
+  activeProfileId: 'teacher-cui-alibaba', profiles: [{ id: 'teacher-cui-alibaba', name: 'Teacher Cui 阿里云同声传译', provider: 'alibabaCloud', credentialPolicy: 'maskedOnly', credentialState: 'present', alibabaRealtimeMode: 'liveTranslate', alibabaWorkspaceId: 'preview' }] };
+const noop = async () => {};
+const props = { settings, model: overlayControlPanelModel(settings), phase: 'listening', status: { source: '自动', separator: '→', target: '中文' },
+  isPaused: false, isWaitingForFinalTranslation: false, isChangingSession: false,
+  onDismiss: noop, onSwitchSourceLanguage: noop, onSwitchTargetLanguage: noop, onSelectProfile: noop,
+  onSetSkipTranslation: noop, onSetIntermediateSubtitles: noop, onSetSubtitleDividers: noop, onSetSubtitleTimestamps: noop,
+  onSetSubtitleDisplayMode: noop, onSetImmersiveMode: noop, onSetOverlayLocked: noop, onShowSettings: noop };
+createRoot(document.getElementById('root')).render(React.createElement(OverlayControlPanel, props));
+</script></body></html>

@@ -1,0 +1,15 @@
+<!doctype html><html lang="zh-CN"><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>每日额度界面预览（无采音）</title>
+<style>:root{--mimi-ui-font:"Segoe UI","Microsoft YaHei",sans-serif}body{margin:0;padding:24px;background:#f5f5f5;color:#171717;font:14px/1.6 var(--mimi-ui-font)}main{max-width:640px;margin:auto;padding:24px;background:#fff}h1{font-size:20px}.caption-preview{background:#171717;padding:16px}.preview-label{color:#737373}</style>
+<main><p class="preview-label">仅界面预览 · 不采音、不连接翻译服务</p><h1>Teacher Cui</h1><div id="root"></div></main>
+<script type="module">
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import { AuthorizationContext, signedOut } from '/src/lib/authorization.ts';
+import { AccountPanel } from '/src/windows/account/AccountPanel.tsx';
+import { OverlayTitle } from '/src/windows/overlay/OverlayTitle.tsx';
+import '/src/windows/account/account.css';
+const exhausted = new URLSearchParams(location.search).has('exhausted');
+const state = { ...signedOut, authenticated: true, username: '界面预览', expiresAt: Date.UTC(2026,11,1), quota: { day: 20000, limitMs: 3600000, usedMs: exhausted ? 3600000 : 900000, remainingMs: exhausted ? 0 : 2700000, notice: '由于模型费用昂贵，默认每日翻译时长为60分钟。', notification: '课程期间如需延长时长，请联系老师。', storageError: false } };
+if (new URLSearchParams(location.search).has('billing')) state.billing = { mode: 'billing', period: { id: 'preview-cycle', name: '11月陪跑', startedAt: Date.UTC(2026,10,7), usedMs: 5415000 }, pending: true, storageError: false };
+createRoot(document.getElementById('root')).render(React.createElement(AuthorizationContext, { value: state }, React.createElement(AccountPanel), React.createElement('div', { className: 'caption-preview' }, React.createElement(OverlayTitle))));
+</script></html>

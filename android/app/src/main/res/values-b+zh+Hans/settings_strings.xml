@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_heading">设置</string>
+    <string name="settings_interface_language">界面语言</string>
+    <string name="settings_language_system">跟随系统</string>
+    <string name="settings_language_failed">无法更改界面语言，请重试。</string>
+    <string name="settings_back">返回</string>
+    <string name="settings_advanced">高级设置</string>
+    <string name="settings_font">字幕字号</string>
+    <string name="settings_color">字幕颜色</string>
+    <string name="settings_opacity">字幕不透明度</string>
+    <string name="settings_background">背景不透明度</string>
+    <string name="settings_immersive">沉浸字幕</string>
+    <string name="settings_immersive_help">只显示文字，不挡住视频操作。切换后立即生效；字幕旁可退出，也可在首页关闭。</string>
+    <string name="settings_history">保留历史字幕</string>
+    <string name="settings_history_help">默认关闭。开启后仅在本次会话内保留；关闭或停止字幕后清除。</string>
+    <string name="settings_reset">恢复字幕位置</string>
+    <string name="settings_reset_done">已恢复到底部居中</string>
+    <string name="settings_save">保存服务设置</string>
+    <string name="settings_saved">已保存</string>
+    <string name="settings_font_value">%1$d sp</string>
+    <string name="settings_percent_value">%1$d%%</string>
+    <string name="settings_history_off">关闭</string>
+    <string name="settings_history_value">%1$d 条</string>
+    <string name="settings_color_white">白色（默认）</string>
+    <string name="settings_color_teal">青绿</string>
+    <string name="settings_color_yellow">黄色</string>
+    <string name="settings_color_green">绿色</string>
+    <string name="settings_color_pink">粉色</string>
+    <string name="settings_advanced_collapse">收起高级设置</string>
+    <string name="settings_display_mode">显示内容</string>
+    <string name="display_translation">只看译文</string>
+    <string name="display_original">只看原文</string>
+    <string name="display_bilingual">原文 + 译文</string>
+    <string name="settings_width">字幕宽度</string>
+    <string name="overlay_drag">拖动字幕</string>
+    <string name="overlay_resize">调整字幕宽度</string>
+    <string name="stopping_capture">正在停止字幕…</string>
+    <string name="service_stop_failed">停止字幕失败，请重试。</string>
+    <string name="settings_display_mode_help">只改变显示内容。语音识别和翻译仍由当前服务处理。</string>
+</resources>
