@@ -10,7 +10,7 @@ import type { SettingsDraft, SubtitleAlignment } from "../../lib/types";
 import { SUBTITLE_DISPLAY_OPTIONS, VISIBLE_SUBTITLE_COUNT_OPTIONS, visibleSubtitleCountChoice, visibleSubtitleCountDraft, subtitleDisplayShortcut } from "../../lib/subtitleDisplay";
 import { subtitleBackgroundColor } from "../../lib/subtitleColor";
 import type { SubtitleDisplayMode } from "../../lib/types";
-import { MAX_SUBTITLE_FONT_SIZE, MIN_SUBTITLE_FONT_SIZE, subtitleTextStyle } from "../../lib/subtitleTypography";
+import { immersiveBackdropStyle, MAX_SUBTITLE_FONT_SIZE, MIN_SUBTITLE_FONT_SIZE, subtitleTextStyle } from "../../lib/subtitleTypography";
 import { subtitleFontFamily } from "../../lib/subtitleFont";
 import { SubtitleFontControl } from "./SubtitleFontControl";
 import { SubtitleColorControl } from "./SubtitleColorControl";
@@ -22,7 +22,7 @@ import { useSettingsTheme } from "./useSettingsTheme";
 import { DockPreference } from "./DockPreference";
 import { AppearancePicker } from "./AppearancePicker";
 import { PulseRing } from "../overlay/PulseRing";
-import type { PulseStyle } from "../../lib/types";
+import type { ImmersiveTextStyle, PulseStyle } from "../../lib/types";
 import { useResolvedMotion } from "../overlay/animation";
 import { SettingsRow, SettingsSection, SettingsSelect } from "./SettingsPrimitives";
 import { QuickStartGuide } from "./QuickStartGuide";
@@ -90,7 +90,11 @@ export function SettingsView({ managed = false }: { managed?: boolean }) {
     kind,
     color: settings.audioInput === "microphone" ? settings.microphoneSubtitleColor ?? "yellow" : settings.subtitleColor,
     blendsWithBackground: settings.subtitleBlendsWithBackground,
+    immersiveTextStyle: settings.immersiveTextStyle ?? "outline",
+    immersiveTextBold: settings.immersiveTextBold !== false,
   });
+  const previewBackdropStyle = immersiveBackdropStyle(settings.subtitleBlendsWithBackground, settings.immersiveTextStyle ?? "outline");
+  const previewBackdrop = (text: string) => previewBackdropStyle ? <span style={previewBackdropStyle}>{text}</span> : text;
 
   const activeProfile =
     settings.profiles.find((profile) => profile.id === settings.activeProfileId) ??
@@ -104,6 +108,7 @@ export function SettingsView({ managed = false }: { managed?: boolean }) {
   );
   const [initialCategoryResolved, setInitialCategoryResolved] = useState(initializationReady);
   const contentScrollRef = useRef<HTMLDivElement>(null);
+  const [hasMoreBelow, setHasMoreBelow] = useState(false);
   const [appleResourcesRequest, setAppleResourcesRequest] = useState(0);
   const appleResourcesSequence = useRef(0);
   const [profileEditorRequest, setProfileEditorRequest] = useState(0);
@@ -155,6 +160,41 @@ export function SettingsView({ managed = false }: { managed?: boolean }) {
   useLayoutEffect(() => {
     if (contentScrollRef.current) contentScrollRef.current.scrollTop = 0;
   }, [activeCategory]);
+
+  useEffect(() => {
+    const element = contentScrollRef.current;
+    if (!element) return;
+    const update = () => {
+      const remaining = element.scrollHeight - element.scrollTop - element.clientHeight;
+      const more = element.clientHeight > 0 && remaining > 24;
+      setHasMoreBelow((current) => (current === more ? current : more));
+    };
+    update();
+    const frame = window.requestAnimationFrame(update);
+    element.addEventListener("scroll", update, { passive: true });
+    window.addEventListener("resize", update);
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(update) : null;
+    observer?.observe(element);
+    if (element.firstElementChild) observer?.observe(element.firstElementChild);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      element.removeEventListener("scroll", update);
+      window.removeEventListener("resize", update);
+      observer?.disconnect();
+    };
+  }, [activeCategory, initializationReady, sessionReaderOpen]);
+
+  const scrollMoreBelow = useCallback(() => {
+    const element = contentScrollRef.current;
+    if (!element) return;
+    const step = Math.max(260, Math.round(element.clientHeight * 0.65));
+    const reduced = typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (typeof element.scrollBy === "function") {
+      element.scrollBy({ top: step, behavior: reduced ? "auto" : "smooth" });
+    } else {
+      element.scrollTop += step;
+    }
+  }, []);
 
   useEffect(() => {
     if (diagnosticNavigationFocus.current === null) return;
@@ -255,6 +295,7 @@ export function SettingsView({ managed = false }: { managed?: boolean }) {
         </div>
         <SettingsQuitFooter onQuit={quit} />
       </aside>
+      <div className="settings-console__main">
       <div className="settings-console__scroll" ref={contentScrollRef}>
         <div className="settings-console__frame">
           {!(activeCategory === "export" && sessionReaderOpen) && <header className="settings-page-header settings-page-header--help">
@@ -262,9 +303,6 @@ export function SettingsView({ managed = false }: { managed?: boolean }) {
             {pageDescriptions[activeCategory] && <SettingsHelp text={pageDescriptions[activeCategory]} label={I18N.settings.helpLabel} />}
           </header>}
           {initializationReady && <SubtitleSessionControls visible={activeCategory === "subtitles"} onConfigure={navigateToSettings} />}
-          {activeCategory === "subtitles" && <p role="note" style={{ fontSize: 14, margin: "0 0 16px", lineHeight: 1.6 }}>
-            开始字幕后，所选音源会发送至阿里云并可能产生费用。麦克风仅在你主动选择后采集；录音与字幕保存默认关闭。
-          </p>}
           <div className="settings-layout">
             {!initializationReady ? <SettingsInitializationStatus status={initializationStatus} error={initializationError} onRetry={() => { void initialize(); }} /> : <>
             {activeCategory === "guide" && (
@@ -288,7 +326,13 @@ export function SettingsView({ managed = false }: { managed?: boolean }) {
                     data-immersive={settings.subtitleBlendsWithBackground}
                   >
                     <div className="subtitle-preview__label">
-                      <span>{I18N.settings.subtitlePreview}</span>
+                      <span className="subtitle-preview__label-heading">
+                        <span>{I18N.settings.subtitlePreview}</span>
+                        <SettingsHelp
+                          text="开始字幕后，所选音源会发送至云端同声传译服务并可能产生费用。麦克风仅在你主动选择后采集；录音与字幕保存默认关闭。"
+                          label={I18N.settings.helpLabel}
+                        />
+                      </span>
                     </div>
                     <div
                       className="subtitle-preview__stage"
@@ -302,10 +346,10 @@ export function SettingsView({ managed = false }: { managed?: boolean }) {
                         style={{ background: settings.subtitleBlendsWithBackground ? "transparent" : subtitleBackgroundColor(settings.subtitleBackgroundOpacity) }}
                       >
                         {settings.subtitleDisplayMode !== "translation" && (
-                          <span style={previewTextStyle("source")}>{I18N.settings.previewOriginal}</span>
+                          <span style={previewTextStyle("source")}>{previewBackdrop(I18N.settings.previewOriginal)}</span>
                         )}
                         {settings.subtitleDisplayMode !== "original" && (
-                          <strong style={previewTextStyle("translation")}>{I18N.settings.previewTranslation}</strong>
+                          <strong style={previewTextStyle("translation")}>{previewBackdrop(I18N.settings.previewTranslation)}</strong>
                         )}
                       </div>
                     </div>
@@ -340,6 +384,24 @@ export function SettingsView({ managed = false }: { managed?: boolean }) {
                             { value: "ribbon", label: I18N.settings.pulseStyleRibbon },
                           ]}
                           onChange={(value) => void savePreference({ pulseStyle: value as PulseStyle }, I18N.settings.pulseStyle)}
+                        />
+                      </SettingsRow>
+                      <SettingsRow label={I18N.settings.immersiveTextStyle} description={I18N.settings.immersiveTextStyleHelp}>
+                        <SettingsSelect
+                          label={I18N.settings.immersiveTextStyle}
+                          value={settings.immersiveTextStyle ?? "outline"}
+                          options={[
+                            { value: "outline", label: I18N.settings.immersiveTextStyleOutline },
+                            { value: "backdrop", label: I18N.settings.immersiveTextStyleBackdrop },
+                          ]}
+                          onChange={(value) => void savePreference({ immersiveTextStyle: value as ImmersiveTextStyle }, I18N.settings.immersiveTextStyle)}
+                        />
+                      </SettingsRow>
+                      <SettingsRow label="沉浸文字加粗" description="控制沉浸模式字幕是否加粗，关闭后使用常规字重。">
+                        <Switch
+                          checked={settings.immersiveTextBold !== false}
+                          aria-label="沉浸文字加粗"
+                          onChange={(immersiveTextBold) => void savePreference({ immersiveTextBold }, "沉浸文字加粗")}
                         />
                       </SettingsRow>
                       <SettingsRow label={I18N.settings.subtitleDividers} description={I18N.settings.subtitleDividersHelp}>
@@ -564,6 +626,18 @@ export function SettingsView({ managed = false }: { managed?: boolean }) {
             </>}
           </div>
         </div>
+      </div>
+      {hasMoreBelow && (
+        <div className="settings-scroll-hint">
+          <button
+            type="button"
+            className="settings-scroll-hint__button"
+            onClick={scrollMoreBelow}
+          >
+            <span>↓ 向下滚动查看更多设置</span>
+          </button>
+        </div>
+      )}
       </div>
       <SettingsToastRegion scopeKey={activeCategory} />
     </main>

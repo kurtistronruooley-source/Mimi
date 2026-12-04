@@ -24,6 +24,7 @@ pub enum TranscriptEvent {
 pub const GEMINI_TRANSCRIPT_QUIET_MS: u64 = 2_000;
 pub const GEMINI_TURN_TAIL_QUIET_MS: u64 = 500;
 const MAXIMUM_ALIGNMENT_SKEW_MS: u64 = 400;
+const UNPAIRED_BLOCK_IDLE_MS: u64 = 20_000;
 const MINIMUM_BUFFER_SAFETY_LIMIT: usize = 4_096;
 const BUFFER_SAFETY_LIMIT_MULTIPLIER: usize = 16;
 const SENTENCE_DELIMITERS: [char; 7] = ['.', '!', '?', '。', '！', '？', '\n'];
@@ -288,6 +289,27 @@ impl OpenAITranscriptPairCommitter {
         }
     }
 
+    fn retire_unpaired_block_before_append(&mut self, now_ms: Option<u64>) -> Vec<TranscriptEvent> {
+        if !self.stable_block_mode
+            || !(is_meaningful(&self.source.text) ^ is_meaningful(&self.translation.text))
+            || now_ms
+                .zip(self.last_delta_ms)
+                .is_none_or(|(now, last)| now.saturating_sub(last) < UNPAIRED_BLOCK_IDLE_MS)
+        {
+            return Vec::new();
+        }
+        // A long-idle single lane has no bilingual confirmation. Keep it
+        // visible during the wait, but never prepend it to a later clip.
+        self.reset();
+        vec![
+            TranscriptEvent::SourceDraft {
+                text: String::new(),
+                language: self.source_language.clone(),
+            },
+            TranscriptEvent::TranslationDraft(String::new()),
+        ]
+    }
+
     pub fn append_source_delta(
         &mut self,
         delta: &str,
@@ -296,9 +318,10 @@ impl OpenAITranscriptPairCommitter {
         if delta.is_empty() {
             return Vec::new();
         }
+        let mut retired = self.retire_unpaired_block_before_append(elapsed_ms);
         if self.stable_block_mode {
             if !self.source.merge_gemini(delta) {
-                return Vec::new();
+                return retired;
             }
             self.last_delta_ms = elapsed_ms;
         } else {
@@ -308,7 +331,8 @@ impl OpenAITranscriptPairCommitter {
             text: self.source.text.clone(),
             language: self.source_language.clone(),
         };
-        self.events_after_append(preview)
+        retired.extend(self.events_after_append(preview));
+        retired
     }
 
     pub fn append_translation_delta(
@@ -319,16 +343,18 @@ impl OpenAITranscriptPairCommitter {
         if delta.is_empty() {
             return Vec::new();
         }
+        let mut retired = self.retire_unpaired_block_before_append(elapsed_ms);
         if self.stable_block_mode {
             if !self.translation.merge_gemini(delta) {
-                return Vec::new();
+                return retired;
             }
             self.last_delta_ms = elapsed_ms;
         } else {
             self.translation.append(delta, elapsed_ms);
         }
         let preview = TranscriptEvent::TranslationDraft(self.translation.text.clone());
-        self.events_after_append(preview)
+        retired.extend(self.events_after_append(preview));
+        retired
     }
 
     fn events_after_append(&mut self, preview: TranscriptEvent) -> Vec<TranscriptEvent> {
@@ -533,19 +559,19 @@ mod tests {
         assert!(!events
             .iter()
             .any(|e| matches!(e, TranscriptEvent::SubtitleFinalPair { .. })));
-        assert!(stream.settle(1_900).is_empty());
-        stream.append_translation_delta("后半部分。", Some(1_000));
-        stream.append_source_delta(" Next sentence.", Some(1_100));
-        stream.append_translation_delta("下一句。", Some(1_900));
-        assert!(stream.settle(3_899).is_empty());
+        assert!(stream.settle(100 + GEMINI_TRANSCRIPT_QUIET_MS - 1).is_empty());
+        stream.append_translation_delta("后半部分。", Some(500));
+        stream.append_source_delta(" Next sentence.", Some(600));
+        stream.append_translation_delta("下一句。", Some(900));
+        assert!(stream.settle(900 + GEMINI_TRANSCRIPT_QUIET_MS - 1).is_empty());
         assert!(
-            matches!(stream.settle(3_900).as_slice(), [TranscriptEvent::SubtitleFinalPair { source, translation, .. }] if source == "First sentence. Next sentence." && translation == "第一部分。后半部分。下一句。")
+            matches!(stream.settle(900 + GEMINI_TRANSCRIPT_QUIET_MS).as_slice(), [TranscriptEvent::SubtitleFinalPair { source, translation, .. }] if source == "First sentence. Next sentence." && translation == "第一部分。后半部分。下一句。")
         );
         assert!(!stream.has_pending());
         // A genuine repetition belongs to a new block, not a deduplication filter.
         stream.append_source_delta("First sentence.", Some(4_000));
         stream.append_translation_delta("第一句。", Some(4_100));
-        assert_eq!(stream.settle(6_100).len(), 1);
+        assert_eq!(stream.settle(4_100 + GEMINI_TRANSCRIPT_QUIET_MS).len(), 1);
     }
 
     #[test]
@@ -569,8 +595,8 @@ mod tests {
         stream.append_source_delta("Complete.", Some(0));
         assert!(stream.settle(5_000).is_empty());
         stream.append_translation_delta("尚未完成", Some(5_100));
-        assert!(stream.settle(7_099).is_empty());
-        assert!(matches!(stream.settle(7_100).as_slice(),
+        assert!(stream.settle(5_100 + GEMINI_TRANSCRIPT_QUIET_MS - 1).is_empty());
+        assert!(matches!(stream.settle(5_100 + GEMINI_TRANSCRIPT_QUIET_MS).as_slice(),
             [TranscriptEvent::SubtitleFinalPair { source, translation, .. }]
             if source == "Complete." && translation == "尚未完成"));
         assert!(!stream.has_pending());
@@ -626,13 +652,13 @@ mod tests {
         stream.append_translation_delta("你好", Some(0));
         stream.append_translation_delta("你好世界", Some(100));
         assert!(stream
-            .append_source_delta("Hello world", Some(1_900))
+            .append_source_delta("Hello world", Some(100 + GEMINI_TRANSCRIPT_QUIET_MS - 100))
             .is_empty());
         assert!(stream
-            .append_translation_delta("你好世界", Some(2_000))
+            .append_translation_delta("你好世界", Some(100 + GEMINI_TRANSCRIPT_QUIET_MS - 50))
             .is_empty());
-        assert!(stream.settle(2_099).is_empty());
-        assert_eq!(stream.settle(2_100).len(), 1);
+        assert!(stream.settle(100 + GEMINI_TRANSCRIPT_QUIET_MS - 1).is_empty());
+        assert_eq!(stream.settle(100 + GEMINI_TRANSCRIPT_QUIET_MS).len(), 1);
         // Local silence is not a provider boundary; a resend stays ignored.
         assert!(stream
             .append_translation_delta("你好世界", Some(3_000))

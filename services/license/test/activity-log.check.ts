@@ -139,7 +139,7 @@ test("retention expires records after ninety days and caps history at two hundre
     maintainActivityLog(db, now);
     assert.equal((db.prepare("SELECT COUNT(*) n FROM activity_log").get() as { n: number }).n, 200000);
     assert.equal(db.prepare("SELECT 1 FROM activity_log WHERE action='old'").get(), undefined);
-    assert.equal(db.pragma("user_version", { simple: true }), 5);
+    assert.equal(db.pragma("user_version", { simple: true }), 8);
   } finally { db.close(); }
 });
 
@@ -156,5 +156,88 @@ test("Key mutations and rejected unknown routes log only canonical interfaces an
     assert.equal(f.rows().at(-1)!.route, "unmatched"); assert.equal(f.rows().at(-1)!.ip, "unknown");
     const data = JSON.stringify(f.rows());
     for (const value of [payload.apiKey, payload.workspaceId, "NEVER_STORE"]) assert.ok(!data.includes(value));
+  } finally { await f.close(); }
+});
+
+test("page pagination, action type filtering, silent read polling, and log cleanup work end to end", async () => {
+  const f = await fixture(); try {
+    const beforePolling = f.rows().length;
+    // Routine successful admin GET polling must not spam activity_log.
+    assert.equal((await f.app.inject({ url: "/api/v1/admin/keys", headers: f.headers })).statusCode, 200);
+    assert.equal((await f.app.inject({ url: "/api/v1/admin/accounts", headers: f.headers })).statusCode, 200);
+    assert.equal((await f.logs()).statusCode, 200);
+    assert.equal(f.rows().length, beforePolling);
+
+    // Seed mixed logs: 45 client_login, 5 admin_key_save, 12 legacy read/update-check spam rows.
+    const insert = f.db.prepare("INSERT INTO activity_log(at,action,category,status,ip) VALUES(?,?,?,?,?)");
+    for (let i = 0; i < 45; i++) insert.run(f.now() + i, "client_login", "client", 200, "127.0.0.1");
+    for (let i = 0; i < 5; i++) insert.run(f.now() + 100 + i, "admin_key_save", "admin", 200, "127.0.0.1");
+    for (let i = 0; i < 7; i++) insert.run(f.now() + 200 + i, "admin_keys", "read", 200, "127.0.0.1");
+    for (let i = 0; i < 5; i++) insert.run(f.now() + 300 + i, "client_update_check", "client", 200, "127.0.0.1");
+
+    // Page-number pagination + action filter.
+    const p1 = (await f.logs("?action=client_login&page=1")).json();
+    assert.equal(p1.page, 1); assert.equal(p1.totalPages, 3); assert.equal(p1.total, 45); assert.equal(p1.events.length, 20);
+    assert.equal(p1.redundantCount, 12);
+    assert.ok(p1.availableActions.includes("client_login") && p1.availableActions.includes("admin_keys"));
+    const p2 = (await f.logs("?action=client_login&page=2")).json();
+    assert.equal(p2.page, 2); assert.equal(p2.events.length, 20);
+    assert.ok(!p2.events.some((row: { seq: number }) => p1.events.some((old: { seq: number }) => row.seq === old.seq)));
+    const p3 = (await f.logs("?action=client_login&page=3")).json();
+    assert.equal(p3.page, 3); assert.equal(p3.events.length, 5);
+    const clamped = (await f.logs("?action=client_login&page=99")).json();
+    assert.equal(clamped.page, 3); assert.equal(clamped.events.length, 5);
+
+    // Invalid page / action filters are rejected.
+    for (const q of ["?page=0", "?page=abc", "?action=bad-char!"]) assert.equal((await f.logs(q)).statusCode, 400);
+
+    // Cleanup requires valid CSRF.
+    assert.equal((await f.app.inject({ method: "POST", url: "/api/v1/admin/logs/cleanup", headers: { ...f.headers, "x-csrf-token": "bad" }, payload: { mode: "redundant" } })).statusCode, 403);
+    // Clean redundant read & legacy update-check logs while keeping real client/admin events.
+    const cleaned = await f.app.inject({ method: "POST", url: "/api/v1/admin/logs/cleanup", headers: f.headers, payload: { mode: "redundant" } });
+    assert.equal(cleaned.statusCode, 200);
+    assert.equal(cleaned.json().deleted, 12);
+    const afterRedundant = (await f.logs()).json();
+    assert.equal(afterRedundant.redundantCount, 0);
+    assert.equal((await f.logs("?action=client_login")).json().total, 45);
+    assert.equal((await f.logs("?action=admin_key_save")).json().total, 5);
+    assert.equal((await f.logs("?action=admin_logs_cleanup&result=success")).json().total, 1);
+    assert.equal((await f.logs("?action=admin_logs_cleanup&result=failure")).json().total, 1);
+
+    // Clean a specific action type.
+    const cleanedAction = await f.app.inject({ method: "POST", url: "/api/v1/admin/logs/cleanup", headers: f.headers, payload: { mode: "action", action: "admin_key_save" } });
+    assert.equal(cleanedAction.statusCode, 200);
+    assert.equal(cleanedAction.json().deleted, 5);
+    assert.equal((await f.logs("?action=admin_key_save")).json().total, 0);
+  } finally { await f.close(); }
+});
+
+test("installer downloads correlate unique student by IP without guessing on shared IPs", async () => {
+  const f = await fixture(true); try {
+    const hash = await hashPassword(f.password);
+    f.db.prepare("INSERT INTO accounts(id,username,password_hash,role,expires_at,created_at) VALUES('student2','student-two',?,'student',?,?)").run(hash, f.now() + 86400_000, f.now());
+
+    // student-one logs in from 203.0.113.50; an unauthenticated installer download from the same IP correlates to student-one.
+    const login1 = await f.app.inject({ method: "POST", url: "/api/v1/login", headers: { "cf-connecting-ip": "203.0.113.50" }, payload: { username: "student-one", password: f.password, version: "1.2.1" } });
+    assert.equal(login1.statusCode, 200);
+    await f.app.inject({ method: "GET", url: "/api/v1/releases/1.3.8/installer", headers: { "cf-connecting-ip": "203.0.113.50" } });
+    const latest = f.rows().at(-1)!;
+    assert.equal(latest.action, "client_download");
+    assert.equal(latest.actor_name, "student-one");
+    assert.deepEqual(JSON.parse(String(latest.detail)), { ipInferred: true });
+
+    // Historical unattributed client_download from the same IP is also enriched on read.
+    f.db.prepare("INSERT INTO activity_log(at,action,category,status,ip,version) VALUES(?,'client_download','client',200,'203.0.113.50','1.3.8')").run(f.now());
+    const listed = (await f.logs("?action=client_download")).json();
+    assert.equal(listed.events[0].actorName, "student-one");
+    assert.deepEqual(JSON.parse(listed.events[0].detail), { ipInferred: true });
+
+    // Shared IP with two active students must stay unattributed instead of guessing wrong.
+    const login2 = await f.app.inject({ method: "POST", url: "/api/v1/login", headers: { "cf-connecting-ip": "203.0.113.50" }, payload: { username: "student-two", password: f.password, version: "1.2.1" } });
+    assert.equal(login2.statusCode, 200);
+    await f.app.inject({ method: "GET", url: "/api/v1/releases/1.3.8/installer", headers: { "cf-connecting-ip": "203.0.113.50" } });
+    const ambiguous = f.rows().at(-1)!;
+    assert.equal(ambiguous.action, "client_download");
+    assert.equal(ambiguous.actor_name, "");
   } finally { await f.close(); }
 });

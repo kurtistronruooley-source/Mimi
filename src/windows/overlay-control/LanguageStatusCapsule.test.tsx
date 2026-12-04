@@ -8,7 +8,7 @@ import { LanguageStatusCapsule } from "./LanguageStatusCapsule";
 import { audioInputLabel } from "../../lib/audioInput";
 import { recordingStatusLabel } from "../../lib/recordingStatus";
 
-it("keeps the summary action and software name beside the language button without changing its toggle", async () => {
+it("keeps the software name beside the language button when showBrand is enabled without changing its toggle", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
   const host = document.createElement("div"); document.body.append(host);
@@ -19,9 +19,8 @@ it("keeps the summary action and software name beside the language button withou
       settings={useStore.getState().settings} isPaused={false} isWaitingForFinalTranslation={false}
       expanded={false} showBrand onToggle={toggle} />));
     const button = host.querySelector<HTMLButtonElement>("button")!;
-    expect(button.nextElementSibling?.textContent).toContain("课堂总结");
-    expect(button.nextElementSibling?.nextElementSibling?.getAttribute("data-testid")).toBe("overlay-product-title");
-    expect(button.nextElementSibling?.nextElementSibling?.textContent).toBe("Teacher Cui同声传译助手");
+    expect(button.nextElementSibling?.getAttribute("data-testid")).toBe("overlay-product-title");
+    expect(button.nextElementSibling?.textContent).toBe("Teacher Cui同声传译助手");
     expect(button.textContent).not.toContain("Teacher Cui");
     await act(async () => button.click());
     expect(toggle).toHaveBeenCalledOnce();

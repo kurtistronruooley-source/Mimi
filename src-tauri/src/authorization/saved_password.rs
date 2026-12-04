@@ -46,7 +46,7 @@ impl SavedPasswordStore {
                         serde_json::from_str(&raw).map_err(|_| "saved_password_unavailable")?;
                     if credentials.username.is_empty()
                         || credentials.username.len() > 48
-                        || !(8..=128).contains(&credentials.password.chars().count())
+                        || !(7..=128).contains(&credentials.password.chars().count())
                     {
                         return Err("saved_password_unavailable".into());
                     }
@@ -61,7 +61,7 @@ impl SavedPasswordStore {
         if let Some(store) = &self.store {
             if username.is_empty()
                 || username.len() > 48
-                || !(8..=128).contains(&password.chars().count())
+                || !(7..=128).contains(&password.chars().count())
             {
                 return Err("saved_password_unavailable".into());
             }

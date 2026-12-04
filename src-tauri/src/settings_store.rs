@@ -280,6 +280,16 @@ pub enum PulseStyle {
     Ribbon,
 }
 
+/// Immersive-mode text treatment: a crisp outline or a translucent backdrop.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ImmersiveTextStyle {
+    Backdrop,
+    #[default]
+    #[serde(other)]
+    Outline,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct OverlayFrame {
     pub x: f64,
@@ -325,6 +335,9 @@ pub struct Preferences {
     pub immersive_speech_only: bool,
     #[serde(default)]
     pub selection_speech_mode: bool,
+    #[serde(default)]
+    pub immersive_text_style: ImmersiveTextStyle,
+    pub immersive_text_bold: bool,
     pub overlay_locked: bool,
     pub overlay_frame: Option<OverlayFrame>,
     pub frame_layout_version: u64,
@@ -359,13 +372,13 @@ impl Default for Preferences {
             subtitle_background_opacity: 80,
             subtitle_color: SubtitleColor::Teal,
             microphone_subtitle_color: SubtitleColor::Yellow,
-            source_layout: SourceLayout::Vertical,
+            source_layout: SourceLayout::Horizontal,
             silence_stop_minutes: 0,
             speech: Default::default(),
             subtitle_alignment: SubtitleAlignment::Center,
             subtitle_display_mode: SubtitleDisplayMode::Translation,
             show_intermediate_subtitles: true,
-            show_subtitle_dividers: false,
+            show_subtitle_dividers: true,
             show_subtitle_timestamps: false,
             custom_subtitle_count_enabled: false,
             visible_subtitle_count: DEFAULT_VISIBLE_SUBTITLE_COUNT,
@@ -375,6 +388,8 @@ impl Default for Preferences {
             subtitle_blends_with_background: false,
             immersive_speech_only: false,
             selection_speech_mode: false,
+            immersive_text_style: ImmersiveTextStyle::Outline,
+            immersive_text_bold: true,
             overlay_locked: false,
             overlay_frame: None,
             frame_layout_version: 0,
@@ -1430,7 +1445,7 @@ impl SettingsStore {
         profile_id: &str,
         name: &str,
     ) -> Result<ServiceProfile, String> {
-        if profile_id == teacher_cui::MANAGED_PROFILE {
+        if teacher_cui::is_managed_profile(profile_id) {
             return Err("受保护的内置配置不能复制，请新建自己的服务配置。".into());
         }
         if self.catalog_write_blocked {
@@ -2088,7 +2103,7 @@ impl SettingsStore {
     }
 
     pub fn profile_credential_storage(&self, _profile_id: &str) -> &'static str {
-        if _profile_id == teacher_cui::MANAGED_PROFILE && !self.is_ui_test {
+        if teacher_cui::is_managed_profile(_profile_id) && !self.is_ui_test {
             if self.secret.uses_dpapi() {
                 "dpapiFile"
             } else {
@@ -2103,27 +2118,38 @@ impl SettingsStore {
         if self.catalog_write_blocked {
             return Err(PROFILE_CATALOG_UNAVAILABLE.into());
         }
-        if self.profile(teacher_cui::MANAGED_PROFILE).is_ok() {
-            return Ok(());
-        }
-        let mut profile = ServiceProfile::new(
+        let mut alibaba = ServiceProfile::new(
             teacher_cui::MANAGED_PROFILE,
             "Teacher Cui 阿里云同声传译",
             ProviderKind::AlibabaCloud,
         )
         .map_err(|e| e.to_string())?;
-        profile
+        alibaba
             .set_alibaba_realtime(
                 crate::core::provider::AlibabaRealtimeMode::LiveTranslate,
                 teacher_cui::WORKSPACE_PLACEHOLDER,
             )
             .map_err(|e| e.to_string())?;
+        let google = ServiceProfile::new(
+            teacher_cui::GOOGLE_MANAGED_PROFILE,
+            "Teacher Cui Google同声传译",
+            ProviderKind::GoogleGeminiLive,
+        )
+        .map_err(|e| e.to_string())?;
+        if self.profile(teacher_cui::MANAGED_PROFILE).is_ok()
+            && self.profile(teacher_cui::GOOGLE_MANAGED_PROFILE).is_ok()
+        {
+            return Ok(());
+        }
         self.mutate_catalog_with_normalization(None, |catalog| {
             if catalog.profiles.is_empty() || catalog.active_profile_id.is_empty() {
-                catalog.active_profile_id = profile.id.clone();
+                catalog.active_profile_id = alibaba.id.clone();
             }
-            if !catalog.profiles.iter().any(|p| p.id == profile.id) {
-                catalog.profiles.push(profile.clone());
+            if !catalog.profiles.iter().any(|p| p.id == alibaba.id) {
+                catalog.profiles.push(alibaba.clone());
+            }
+            if !catalog.profiles.iter().any(|p| p.id == google.id) {
+                catalog.profiles.push(google.clone());
             }
             Ok(())
         })?;
@@ -2131,9 +2157,43 @@ impl SettingsStore {
     }
 
     /// Native login provisioning only: never exposed as a plaintext IPC read.
+    #[cfg(test)]
     pub fn provision_teacher_cui(&self, api_key: &str, workspace: &str) -> Result<(), String> {
-        if !self.secret.uses_protected_store()
-            || !api_key.starts_with("sk-")
+        self.provision_teacher_cui_with_provider("alibaba", api_key, workspace)
+    }
+
+    pub fn provision_teacher_cui_with_provider(
+        &self,
+        provider: &str,
+        api_key: &str,
+        workspace: &str,
+    ) -> Result<(), String> {
+        if !self.secret.uses_protected_store() {
+            return Err("provider_credential_unavailable".into());
+        }
+        if provider == "google" {
+            let valid_google = (api_key.starts_with("AQ.") || api_key.starts_with("AIza"))
+                && (20..=503).contains(&api_key.len())
+                && api_key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
+            if !valid_google {
+                return Err("provider_credential_unavailable".into());
+            }
+            self.initialize_teacher_cui(Path::new(""))?;
+            self.save_credentials(
+                teacher_cui::GOOGLE_MANAGED_PROFILE,
+                &ProviderCredentials::api_key(api_key),
+            )
+            .map_err(|_| "provider_credential_unavailable".to_owned())?;
+            self.mutate_catalog_with_normalization(Some(teacher_cui::GOOGLE_MANAGED_PROFILE), |catalog| {
+                catalog.active_profile_id = teacher_cui::GOOGLE_MANAGED_PROFILE.into();
+                Ok(())
+            })
+            .map_err(|_| "provider_credential_unavailable".to_owned())?;
+            return Ok(());
+        }
+        if !api_key.starts_with("sk-")
             || !(11..=503).contains(&api_key.len())
             || !api_key
                 .bytes()
@@ -2146,6 +2206,7 @@ impl SettingsStore {
         {
             return Err("provider_credential_unavailable".into());
         }
+        self.initialize_teacher_cui(Path::new(""))?;
         self.secret
             .save(
                 self.profile_keychain_service,
@@ -2157,10 +2218,16 @@ impl SettingsStore {
             teacher_cui::MANAGED_PROFILE,
             &ProviderCredentials::api_key(api_key),
         )
+        .map_err(|_| "provider_credential_unavailable".to_owned())?;
+        self.mutate_catalog_with_normalization(Some(teacher_cui::MANAGED_PROFILE), |catalog| {
+            catalog.active_profile_id = teacher_cui::MANAGED_PROFILE.into();
+            Ok(())
+        })
         .map_err(|_| "provider_credential_unavailable".to_owned())
     }
 
     pub fn clear_teacher_cui_credential(&self) -> Result<(), String> {
+        let _ = self.delete_api_key(teacher_cui::GOOGLE_MANAGED_PROFILE);
         self.delete_api_key(teacher_cui::MANAGED_PROFILE)?;
         self.secret
             .delete(self.profile_keychain_service, teacher_cui::WORKSPACE_SLOT)
@@ -2342,7 +2409,7 @@ impl SettingsStore {
         field: CredentialRevealField,
         text_translation: Option<TextTranslation>,
     ) -> Result<Option<String>, String> {
-        if profile_id == teacher_cui::MANAGED_PROFILE {
+        if teacher_cui::is_managed_profile(profile_id) {
             return Err("credential_reveal_disabled".into());
         }
         let profile = self.profile(profile_id)?;
@@ -12484,7 +12551,7 @@ mod tests {
         );
         assert!(!preferences.subtitle_blends_with_background);
         assert!(preferences.show_intermediate_subtitles);
-        assert!(!preferences.show_subtitle_dividers);
+        assert!(preferences.show_subtitle_dividers);
         assert!(!preferences.show_subtitle_timestamps);
         assert_eq!(preferences.pulse_style, PulseStyle::Ribbon);
     }
@@ -12494,7 +12561,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let fake = FakeSecretStore::default();
         let store = SettingsStore::at_path(directory.path().into(), Box::new(fake.clone()));
-        assert_eq!(store.preferences().font_size, 16.0);
+        assert_eq!(store.preferences().font_size, 20.0);
 
         // Existing 14–20px choices survive the wider range without migration.
         // Both the ordinary and active-profile save routes retain larger sizes.
@@ -12520,9 +12587,9 @@ mod tests {
         for (input, expected) in [
             (-1.0, 14.0),
             (100.0, 48.0),
-            (f64::NAN, 16.0),
-            (f64::INFINITY, 16.0),
-            (f64::NEG_INFINITY, 16.0),
+            (f64::NAN, 20.0),
+            (f64::INFINITY, 20.0),
+            (f64::NEG_INFINITY, 20.0),
         ] {
             store
                 .save_preferences(|prefs| prefs.font_size = input)
@@ -12833,7 +12900,7 @@ mod tests {
             .save_api_key(DEFAULT_ALIBABA_PROFILE_ID, "synthetic-asr")
             .unwrap();
         let original_configuration = store.configuration().unwrap();
-        assert!(!store.preferences().show_subtitle_dividers);
+        assert!(store.preferences().show_subtitle_dividers);
         let legacy: Preferences = serde_json::from_str(
             r#"{"keep_subtitle_text_opaque":true,"font_size":22,"subtitle_background_opacity":35}"#,
         )

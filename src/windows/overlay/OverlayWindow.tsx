@@ -26,6 +26,9 @@ import { DragHandle, OverlayDragArea } from "./DragHandle";
 import { PulseRing } from "./PulseRing";
 import { OverlayLatency } from "./OverlayLatency";
 import { OverlayTitle } from "./OverlayTitle";
+import { ClassroomButton } from "../classroom/ClassroomButton";
+import { QuotaStatus } from "../account/QuotaStatus";
+import { capsuleLabels } from "../overlay-control/capsuleLabels";
 import { ResizeHandles } from "./ResizeHandles";
 import { SourceLanes as Timeline } from "./SourceLanes";
 import { useResolvedMotion } from "./animation";
@@ -157,7 +160,7 @@ export function OverlayWindow() {
   const blendsWithBackground = settings.subtitleBlendsWithBackground && !hasSessionError;
   const presentationLocked = settings.isOverlayLocked && !hasSessionError;
   const detachedSpeech = isTauri && /Windows/i.test(navigator.userAgent) && session.isActive
-    && blendsWithBackground && settings.immersiveSpeechOnly === true;
+    && blendsWithBackground && settings.immersiveSpeechOnly === true && !settings.selectionSpeechMode;
   useSpeechLayerPublisher(subtitleRootRef, detachedSpeech);
   // Resolved once per render: an explicit switch overrides the system, and the
   // body class is what the CSS animations key off.
@@ -189,6 +192,13 @@ export function OverlayWindow() {
   const running = OVERLAY_ACTIVITY_PHASES[phase].animationSpeed > 0;
   const primarySettings = useMemo(() => settingsForAudioSource(settings, dual ? "system" : primaryAudioSource), [settings, dual, primaryAudioSource]);
   const microphoneSettings = useMemo(() => settingsForAudioSource(settings, "microphone"), [settings]);
+  const formatLaneDirection = (laneSettings: Pick<typeof settings, "sourceLanguage" | "targetLanguage" | "profiles" | "activeProfileId">) => {
+    const compact = capsuleLabels(laneSettings, null);
+    const shortTarget = laneSettings.targetLanguage === "en" && effectiveUiLanguage() === "zh" ? "英文" : compact.target;
+    return `${compact.source} → ${shortTarget}`;
+  };
+  const systemDirection = formatLaneDirection(settingsForAudioSource(settings, "system"));
+  const microphoneDirection = formatLaneDirection(microphoneSettings);
   const primaryTail = useSubtitleTail(primarySubtitles, primarySettings, dual ? systemTrack ?? EMPTY_SYSTEM : session, running, atomicProvider, "primary", streamingProvider, realtimePreview);
   const microphoneTail = useSubtitleTail(microphoneSubtitles, microphoneSettings, microphoneSubtitles, running, atomicProvider, "microphone", streamingProvider, realtimePreview);
   // Limit only live following. Deliberate reading keeps the bounded session
@@ -315,20 +325,24 @@ export function OverlayWindow() {
   function renderStatusLine() {
     const returnToLive = readingHistory && blocks.length > 0 && !presentationCollapsed;
     const showTiming = session.isActive && !blendsWithBackground;
+    const showClassroom = showSessionControls && !blendsWithBackground && !presentationLocked;
+    const showQuota = !blendsWithBackground && showSessionControls;
     const actionFailed = sessionAction.failed || controlAction.failed;
-    if (!showTiming && !sessionAction.pending && !actionFailed && !returnToLive && !reconnecting) return null;
+    if (!showTiming && !showClassroom && !showQuota && !sessionAction.pending && !actionFailed && !returnToLive && !reconnecting) return null;
     return <div className="overlay-status-row"
-      style={{ top: contentTopBandHeight - 14, columnGap: blendsWithBackground ? 8 : topChromeLayout.dragHandleWidth + 16 }}>
+      style={{ top: contentTopBandHeight - 23, columnGap: blendsWithBackground ? 8 : topChromeLayout.dragHandleWidth + 16 }}>
       <div className="overlay-status-row__leading">
         {reconnecting ? renderReconnecting() : sessionAction.pending || actionFailed ? <div role={sessionAction.pending ? "status" : "alert"} className="overlay-action-feedback">
           {sessionAction.pending ? I18N.overlay.connecting : actionFailureMessage}
         </div> : showTiming ? <OverlayLatency session={session} translationRequired={settings.targetLanguage !== "original"} /> : null}
+        {showQuota && <QuotaStatus compact />}
       </div>
       <div className={`overlay-status-row__trailing${returnToLive ? " overlay-status-row__trailing--reading" : ""}`}>
         {returnToLive && <button type="button" className="overlay-return-to-live" onClick={() => {
           setReadingHistory(false);
           setFollowTailRequest(request => request + 1);
         }}>{I18N.overlay.returnToLive}</button>}
+        {showClassroom && <ClassroomButton compact />}
       </div>
     </div>;
   }
@@ -380,6 +394,9 @@ export function OverlayWindow() {
               fontFamily={settings.subtitleFontFamily}
                 color={settings.subtitleColor}
                 layout={settings.sourceLayout}
+                systemDirection={systemDirection}
+                microphoneDirection={microphoneDirection}
+                audioWaveActive={session.isActive && !session.isPaused}
                 alignment={settings.subtitleAlignment}
                 displayMode={settings.subtitleDisplayMode}
                 showSubtitleDividers={settings.showSubtitleDividers}
@@ -388,6 +405,8 @@ export function OverlayWindow() {
                 microphoneColor={settings.microphoneSubtitleColor}
                 motionEnabled={motionOn}
                 blendsWithBackground
+                immersiveTextStyle={settings.immersiveTextStyle ?? "outline"}
+                immersiveTextBold={settings.immersiveTextBold !== false}
                 immersiveSpeechOnly={settings.immersiveSpeechOnly === true}
                 selectionSpeechMode={settings.selectionSpeechMode === true}
                 followTailRequest={followTailRequest}
@@ -421,7 +440,7 @@ export function OverlayWindow() {
         onMouseLeave={() => setIsHovering(false)}
       >
         <div className="relative flex h-full flex-col" style={{ padding: 5 }}>
-          {!showSessionControls && <div style={{ position: "absolute", top: 6, left: 12, right: 12 }}><OverlayTitle /></div>}
+          {!showSessionControls && <div style={{ position: "absolute", top: 6, left: 12, right: 12 }}><OverlayTitle prominent /></div>}
           {renderStatusLine()}
           {/* The empty top band shares the handle's native gesture. Controls
               and metadata sit above this layer; subtitle content and resize
@@ -597,6 +616,9 @@ export function OverlayWindow() {
               fontFamily={settings.subtitleFontFamily}
               color={settings.subtitleColor}
               layout={settings.sourceLayout}
+              systemDirection={systemDirection}
+              microphoneDirection={microphoneDirection}
+              audioWaveActive={session.isActive && !session.isPaused}
               alignment={settings.subtitleAlignment}
               displayMode={settings.subtitleDisplayMode}
               showSubtitleDividers={settings.showSubtitleDividers}
@@ -604,6 +626,8 @@ export function OverlayWindow() {
               audioInput={settings.audioInput}
               microphoneColor={settings.microphoneSubtitleColor}
               motionEnabled={motionOn}
+              immersiveTextStyle={settings.immersiveTextStyle ?? "outline"}
+              immersiveTextBold={settings.immersiveTextBold !== false}
               immersiveSpeechOnly={settings.immersiveSpeechOnly === true}
                 selectionSpeechMode={settings.selectionSpeechMode === true}
               followTailRequest={followTailRequest}

@@ -19,3 +19,7 @@ delivery/
 .playwright-cli/
 output/
 __pycache__/
+
+# Local sidecar proxy binaries for Windows 1.3.5 packaging
+src-tauri/binaries/
+services/license/bin/

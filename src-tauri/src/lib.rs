@@ -31,6 +31,7 @@ mod development_debugger;
 mod fonts;
 #[cfg(target_os = "linux")]
 mod linux_startup;
+mod local_proxy;
 #[cfg(any(target_os = "macos", test))]
 mod mac_dock;
 #[cfg(target_os = "macos")]
@@ -193,6 +194,7 @@ pub fn run() {
             }
             let session = SessionManager::new(app_handle.clone(), Arc::clone(&settings));
             session.start_silence_monitor();
+            session.start_audio_level_emitter();
             session
                 .authorization
                 .start_monitor(Arc::downgrade(&session));
@@ -223,6 +225,7 @@ pub fn run() {
                     preferences.overlay_locked,
                     preferences.subtitle_blends_with_background,
                     preferences.immersive_speech_only,
+                    preferences.selection_speech_mode,
                 ),
             );
             windows::OverlayControlWindowManager::ensure(&app_handle);
@@ -444,6 +447,7 @@ pub fn run() {
             commands::authorization_forget_password,
             commands::authorization_takeover,
             commands::authorization_logout,
+            commands::authorization_switch_proxy_node,
             commands::authorization_change_password,
             commands::authorization_download_update,
             commands::authorization_install_update,
@@ -526,6 +530,7 @@ pub fn run() {
             commands::session_clear_subtitles,
             commands::session_switch_source_language,
             commands::session_switch_target_language,
+            commands::session_switch_microphone_target_language,
             commands::session_switch_audio_input,
             commands::session_switch_system_audio_target,
             commands::session_switch_translation_mode,

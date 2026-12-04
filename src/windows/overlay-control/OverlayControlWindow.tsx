@@ -32,6 +32,7 @@ import "./overlay-control.css";
 import { overlayControlIslandMaxWidth } from "../overlay/overlayChromeLayout";
 import { useAuthorization } from "../../lib/authorization";
 import { ControlButton } from "../overlay/ControlButton";
+import { ClassroomButton } from "../classroom/ClassroomButton";
 
 /** Child window that morphs between a compact status island and its panel. */
 export const OverlayControlWindow = memo(function OverlayControlWindow({ embedded = false, subtitleRootRef }: {
@@ -236,12 +237,15 @@ export const OverlayControlWindow = memo(function OverlayControlWindow({ embedde
           onSetImmersiveMode={(subtitleBlendsWithBackground) =>
             saveSettings({ subtitleBlendsWithBackground })
           }
+          onSetImmersiveTextBold={(immersiveTextBold) =>
+            saveSettings({ immersiveTextBold })
+          }
           onSetOverlayLocked={setOverlayLocked}
           onShowSettings={showSettings}
         />
       )}
       <div
-        className={mode === "island" ? undefined : "overlay-control-island-measure"}
+        className={mode === "island" ? "overlay-control-island-row" : "overlay-control-island-measure"}
         aria-hidden={mode === "island" ? undefined : true}
       >
         <LanguageStatusCapsule
@@ -258,33 +262,33 @@ export const OverlayControlWindow = memo(function OverlayControlWindow({ embedde
           // The native command routes child-island gestures to the parent
           // subtitle window; embedded Wayland controls use that same window.
           onWidthChange={isTauri ? reportIslandWidth : undefined}
-          // Keep the measurement capsule's natural title width so a restored
-          // island does not shrink. In Immersive Mode the child island owns
-          // the title; the parent canvas omits its duplicate title.
+          // Keep the prominent brand title right beside the language capsule
+          // in both normal and immersive modes.
           showBrand
         />
+        {settings.subtitleBlendsWithBackground && (
+          <div className="immersive-action-strip" aria-label="沉浸模式工具">
+            <ClassroomButton compact />
+            <ControlButton icon={sessionIsPaused ? "play" : "pause"}
+              label={sessionIsPaused ? I18N.overlay.resume : I18N.overlay.pause}
+              onClick={() => { void togglePaused(); }} />
+            <ControlButton icon="eraser" label={I18N.overlay.clearSubtitles}
+              onClick={() => { void clearSubtitles(); }} />
+            <ControlButton icon="blend" label={I18N.overlay.immersiveModeOff}
+              onClick={() => { void saveSettings({ subtitleBlendsWithBackground: false }); }} />
+            <ControlButton icon="gear" label={I18N.overlay.openSettings}
+              onClick={() => { void showSettings(); }} />
+            <ControlButton icon="lock" label={settings.isOverlayLocked ? I18N.overlay.unlockPosition : I18N.overlay.lockPosition}
+              active={settings.isOverlayLocked}
+              onClick={() => { void setOverlayLocked(!settings.isOverlayLocked); }} />
+            <ControlButton icon="speaker" label={I18N.settings.selectionSpeechMode}
+              active={settings.selectionSpeechMode === true}
+              onClick={() => { void saveSettings({ selectionSpeechMode: !settings.selectionSpeechMode }); }} />
+            <ControlButton icon="close" label={I18N.overlay.closeSubtitles}
+              onClick={() => { void stop(); }} />
+          </div>
+        )}
       </div>
-      {mode === "island" && settings.subtitleBlendsWithBackground && (
-        <div className="immersive-action-strip" aria-label="沉浸模式工具">
-          <ControlButton icon={sessionIsPaused ? "play" : "pause"}
-            label={sessionIsPaused ? I18N.overlay.resume : I18N.overlay.pause}
-            onClick={() => { void togglePaused(); }} />
-          <ControlButton icon="eraser" label={I18N.overlay.clearSubtitles}
-            onClick={() => { void clearSubtitles(); }} />
-          <ControlButton icon="blend" label={I18N.overlay.immersiveModeOff}
-            onClick={() => { void saveSettings({ subtitleBlendsWithBackground: false }); }} />
-          <ControlButton icon="gear" label={I18N.overlay.openSettings}
-            onClick={() => { void showSettings(); }} />
-          <ControlButton icon="lock" label={settings.isOverlayLocked ? I18N.overlay.unlockPosition : I18N.overlay.lockPosition}
-            active={settings.isOverlayLocked}
-            onClick={() => { void setOverlayLocked(!settings.isOverlayLocked); }} />
-          <ControlButton icon="speaker" label={I18N.settings.selectionSpeechMode}
-            active={settings.selectionSpeechMode === true}
-            onClick={() => { void saveSettings({ selectionSpeechMode: !settings.selectionSpeechMode }); }} />
-          <ControlButton icon="close" label={I18N.overlay.closeSubtitles}
-            onClick={() => { void stop(); }} />
-        </div>
-      )}
     </div>
   );
 });

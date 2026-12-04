@@ -5,10 +5,78 @@
 use super::SystemAudioCaptureError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
+const SILENCE_TAIL_TRIGGER: Duration = Duration::from_millis(400);
+const SILENCE_TAIL_INTERVAL: Duration = Duration::from_millis(100);
+const SILENCE_TAIL_FRAMES: usize = 12;
+const SILENCE_TAIL_AUDIBLE_PEAK: i16 = 64;
+
+/// Emits bounded trailing silence frames after Windows WASAPI loopback stops
+/// invoking callbacks so server-side VAD can cleanly close utterances.
+#[derive(Default)]
+pub(crate) struct SilenceTailPadder {
+    last_pcm_at: Option<Instant>,
+    last_tail_at: Option<Instant>,
+    needs_tail: bool,
+    tail_frames_sent: usize,
+}
+
+impl SilenceTailPadder {
+    pub(crate) fn observe_pcm(&mut self, pcm: &[u8], now: Instant) {
+        if pcm.is_empty() {
+            return;
+        }
+        self.last_pcm_at = Some(now);
+        self.last_tail_at = None;
+        self.tail_frames_sent = 0;
+        let audible = pcm.as_chunks::<2>().0.iter().any(|&sample| {
+            i16::from_le_bytes(sample).saturating_abs() >= SILENCE_TAIL_AUDIBLE_PEAK
+        });
+        if audible {
+            self.needs_tail = true;
+        }
+    }
+
+    pub(crate) fn poll_silence_frame(
+        &mut self,
+        sample_rate_hz: u32,
+        now: Instant,
+    ) -> Option<Vec<u8>> {
+        if !self.needs_tail {
+            return None;
+        }
+        let last_pcm = self.last_pcm_at?;
+        if now.saturating_duration_since(last_pcm) < SILENCE_TAIL_TRIGGER {
+            return None;
+        }
+        if self.tail_frames_sent >= SILENCE_TAIL_FRAMES {
+            self.needs_tail = false;
+            return None;
+        }
+        if self
+            .last_tail_at
+            .is_some_and(|at| now.saturating_duration_since(at) < SILENCE_TAIL_INTERVAL)
+        {
+            return None;
+        }
+        self.last_tail_at = Some(now);
+        self.tail_frames_sent += 1;
+        if self.tail_frames_sent >= SILENCE_TAIL_FRAMES {
+            self.needs_tail = false;
+        }
+        let frame_bytes = (sample_rate_hz as usize / 10) * 2;
+        Some(vec![0u8; frame_bytes])
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        self.needs_tail = false;
+        self.last_tail_at = None;
+        self.tail_frames_sent = 0;
+    }
+}
 
 /// Bound the caller's wait, not native ownership. A timed-out stop leaves the
 /// worker reserved, so the next start cannot overlap its unfinished destruction.
@@ -438,5 +506,40 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn silence_tail_padder_emits_bounded_tail_only_after_audible_pcm_stops() {
+        let mut padder = SilenceTailPadder::default();
+        let t0 = Instant::now();
+        // Idle capture emits nothing.
+        assert!(padder.poll_silence_frame(16_000, t0 + Duration::from_secs(5)).is_none());
+
+        // Silent PCM alone does not arm the padder.
+        padder.observe_pcm(&vec![0u8; 3200], t0);
+        assert!(padder.poll_silence_frame(16_000, t0 + Duration::from_secs(1)).is_none());
+
+        // Audible PCM arms the padder; emits nothing before 400ms trigger.
+        let mut speech = vec![0u8; 3200];
+        speech[0..2].copy_from_slice(&1000i16.to_le_bytes());
+        padder.observe_pcm(&speech, t0);
+        assert!(padder
+            .poll_silence_frame(16_000, t0 + Duration::from_millis(399))
+            .is_none());
+
+        // Emits exactly 12 x 100ms frames paced at 100ms, then stops.
+        let mut emitted = 0usize;
+        for step in 0..20 {
+            let now = t0 + Duration::from_millis(400 + step * 100);
+            if let Some(frame) = padder.poll_silence_frame(16_000, now) {
+                assert_eq!(frame.len(), 3200);
+                assert!(frame.iter().all(|&b| b == 0));
+                emitted += 1;
+            }
+        }
+        assert_eq!(emitted, SILENCE_TAIL_FRAMES);
+        assert!(padder
+            .poll_silence_frame(16_000, t0 + Duration::from_secs(10))
+            .is_none());
     }
 }

@@ -5,12 +5,12 @@ use crate::core::diagnostics::milliseconds;
 use crate::core::pending_pcm::{PendingPcmGate, PendingPcmGuard};
 use crate::pipeline_log;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
-const QUEUE_CAPACITY: usize = 20;
+const QUEUE_CAPACITY: usize = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum AudioPipelineFailure {
@@ -86,10 +86,15 @@ impl AudioIngress {
         if !self.accepting.load(Ordering::SeqCst) {
             return Err(AudioIngressError::Closed);
         }
+        let meter_level = pcm16_meter_permille(&packet.data);
         self.tx.try_send(packet).map_err(|error| match error {
             mpsc::error::TrySendError::Full(_) => AudioIngressError::Backpressure,
             mpsc::error::TrySendError::Closed(_) => AudioIngressError::Closed,
-        })
+        })?;
+        if meter_level > 0 {
+            self.progress.record_meter_level(meter_level);
+        }
+        Ok(())
     }
 
     fn send(&self, data: Vec<u8>, observe_capture: bool) -> Result<(), AudioIngressError> {
@@ -164,6 +169,7 @@ struct SendProgress {
     last_completed_ms: AtomicU64,
     last_pcm_ms: AtomicU64,
     last_sound_ms: AtomicU64,
+    meter_level_permille: AtomicU32,
 }
 
 impl SendProgress {
@@ -173,7 +179,17 @@ impl SendProgress {
             last_completed_ms: AtomicU64::new(0),
             last_pcm_ms: AtomicU64::new(0),
             last_sound_ms: AtomicU64::new(0),
+            meter_level_permille: AtomicU32::new(0),
         }
+    }
+
+    fn record_meter_level(&self, permille: u32) {
+        self.meter_level_permille
+            .fetch_max(permille.min(1000), Ordering::Relaxed);
+    }
+
+    fn take_meter_level(&self) -> f32 {
+        self.meter_level_permille.swap(0, Ordering::Relaxed) as f32 / 1000.0
     }
 
     fn captured(&self, sound: bool, at: Instant) {
@@ -336,6 +352,12 @@ impl AudioSendPipeline {
         self.progress.input_activity(Instant::now())
     }
 
+    /// Reads and resets the peak perceptual loudness (`0.0..=1.0`) observed on
+    /// outgoing PCM packets since the previous call. Lock-free and content-free.
+    pub fn take_audio_level(&self) -> f32 {
+        self.progress.take_meter_level()
+    }
+
     pub fn pending_pcm_gate(&self) -> PendingPcmGate {
         self.pending_pcm.clone()
     }
@@ -397,6 +419,28 @@ fn peak_pcm16_sample(data: &[u8]) -> i32 {
         peak = peak.max(sample.abs());
     }
     peak
+}
+
+/// Maps a little-endian PCM16 frame's RMS loudness onto `0..=1000` permille
+/// using a speech-friendly `-50 dBFS .. -8 dBFS` window so quiet or far-field
+/// speech registers clearly while sub-floor digital silence stays flat.
+fn pcm16_meter_permille(data: &[u8]) -> u32 {
+    let samples = data.as_chunks::<2>().0;
+    if samples.is_empty() {
+        return 0;
+    }
+    let mut sum_sq = 0.0f64;
+    for chunk in samples {
+        let sample = f64::from(i16::from_le_bytes(*chunk));
+        sum_sq += sample * sample;
+    }
+    let rms = (sum_sq / samples.len() as f64).sqrt() / 32_768.0;
+    if rms <= 0.0 {
+        return 0;
+    }
+    let dbfs = 20.0 * rms.log10();
+    let normalized = ((dbfs + 50.0) / 42.0).clamp(0.0, 1.0);
+    (normalized * 1000.0).round() as u32
 }
 
 fn decibels_full_scale(peak: i32) -> i32 {
@@ -788,5 +832,47 @@ mod activity_tests {
             progress.input_activity(now + Duration::from_secs(5)),
             (false, false)
         );
+    }
+
+    #[tokio::test]
+    async fn audio_level_meter_tracks_speech_and_resets_cleanly() {
+        let pipeline = AudioSendPipeline::spawn(|_| async { Ok::<_, ()>(()) }, |_| {});
+        let ingress = pipeline.ingress().unwrap();
+        assert_eq!(pipeline.take_audio_level(), 0.0);
+
+        // Silence and sub-noise-floor PCM (-60 dBFS) stay at zero.
+        let silent = vec![0u8; 320];
+        ingress.try_send(silent).unwrap();
+        assert_eq!(pipeline.take_audio_level(), 0.0);
+
+        let noise_floor: Vec<u8> = vec![30i16; 160]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        ingress.try_send(noise_floor).unwrap();
+        assert_eq!(pipeline.take_audio_level(), 0.0);
+
+        // Speech-level PCM (~-20 dBFS, amplitude ~3277) registers clearly and
+        // resets to zero after consumption.
+        let speech: Vec<u8> = vec![3277i16; 160]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        ingress.try_send(speech).unwrap();
+        let level = pipeline.take_audio_level();
+        assert!(
+            (0.65..=0.80).contains(&level),
+            "expected ~0.71 for -20 dBFS speech, got {level}"
+        );
+        assert_eq!(pipeline.take_audio_level(), 0.0);
+
+        // Loud signal (~-6 dBFS) clamps cleanly to 1.0.
+        let loud: Vec<u8> = vec![16_384i16; 160]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        ingress.try_send(loud).unwrap();
+        assert_eq!(pipeline.take_audio_level(), 1.0);
+        assert!(pipeline.finish(Duration::from_secs(1)).await);
     }
 }

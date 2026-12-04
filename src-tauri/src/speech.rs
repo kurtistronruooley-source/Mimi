@@ -151,6 +151,7 @@ impl Speech {
             playback: Mutex::new(()),
             #[cfg(not(windows))]
             client: reqwest::Client::builder()
+                .user_agent("TeacherCui-Speech")
                 .timeout(Duration::from_secs(20))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
@@ -301,6 +302,35 @@ impl Speech {
         headers: Vec<(String, String)>,
         body: Vec<u8>,
     ) -> Result<(u16, Vec<u8>), String> {
+        if let Some(proxy_url) = self
+            .app
+            .try_state::<crate::commands::AppState>()
+            .and_then(|state| state.session.local_proxy.url())
+        {
+            let proxy =
+                reqwest::Proxy::all(&proxy_url).map_err(|_| "speech_network_failed")?;
+            let client = reqwest::Client::builder()
+                .user_agent("TeacherCui-Speech")
+                .timeout(Duration::from_secs(20))
+                .redirect(reqwest::redirect::Policy::none())
+                .proxy(proxy)
+                .build()
+                .map_err(|_| "speech_network_failed")?;
+            let method = reqwest::Method::from_bytes(method.as_bytes())
+                .map_err(|_| "speech_network_failed")?;
+            let mut request = client.request(method, endpoint);
+            for (name, value) in headers {
+                request = request.header(name, value);
+            }
+            let response = request
+                .body(body)
+                .send()
+                .await
+                .map_err(|_| "speech_network_failed")?;
+            let status = response.status().as_u16();
+            let bytes = bounded_body(response, 16 * 1024 * 1024).await?;
+            return Ok((status, bytes));
+        }
         #[cfg(windows)]
         {
             tokio::task::spawn_blocking(move || {
@@ -552,8 +582,17 @@ impl Speech {
         caption: &Caption,
         prefs: &SpeechPreferences,
     ) -> Result<Vec<u8>, String> {
-        let voices = self.voices(&prefs.engine).await?;
-        let (voice, locale) = if prefs.engine == "system" {
+        let mut engine = prefs.engine.as_str();
+        let mut voices = self.voices(engine).await?;
+        if engine != "system" && !voices.configured {
+            if let Ok(system_voices) = self.voices("system").await {
+                if system_voices.configured && !system_voices.voices.is_empty() {
+                    engine = "system";
+                    voices = system_voices;
+                }
+            }
+        }
+        let (voice, locale) = if engine == "system" {
             select_system_voice(
                 &voices.voices,
                 &prefs.voice,
@@ -571,7 +610,7 @@ impl Speech {
                     .ok_or("speech_language_unavailable")?;
             (voice, locale.as_str())
         };
-        if prefs.engine == "system" {
+        if engine == "system" {
             let text = if caption.reference == "preview" && !locale.starts_with("zh") {
                 "Hello. Welcome to caption speech.".into()
             } else {
@@ -767,7 +806,6 @@ fn safe_error(s: &str) -> &'static str {
         _ => "speech_playback_failed",
     }
 }
-#[cfg(not(windows))]
 async fn bounded_body(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response

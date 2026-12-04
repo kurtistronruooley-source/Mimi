@@ -137,6 +137,12 @@ impl TranslationClient {
         configuration: &LiveTranslationConfiguration,
         events: ProviderEventSender,
     ) -> Result<Self, TranslationClientError> {
+        events.set_simplified_chinese_policy(
+            crate::core::simplified_chinese::SimplifiedChinesePolicy::for_languages(
+                configuration.source_language,
+                configuration.target_language,
+            ),
+        );
         let credentials = configuration.credentials.validated_for_speech_mode(
             configuration.provider,
             configuration.speech_translation_mode,
@@ -426,6 +432,16 @@ impl TranslationClient {
         }
     }
 
+    /// Returns true only for Gemini Live when valid server frames arrived
+    /// within `window`, allowing transient proxy ping jitter to be absorbed
+    /// without interrupting an actively streaming session.
+    pub fn recent_server_activity_within(&self, window: Duration) -> bool {
+        match self {
+            Self::GeminiLive(client) => client.last_server_activity_elapsed() <= window,
+            _ => false,
+        }
+    }
+
     pub async fn send_audio(&self, pcm_data: &[u8]) -> Result<(), ConnectError> {
         match self {
             Self::LowLatency(client) => client
@@ -632,6 +648,23 @@ impl ConnectError {
             connection_reason, ConnectionCheckReason as Reason,
         };
         if let Self::MT(error) = self {
+            // The independent recognizer bridge uses status 0 for permanent
+            // protocol/setup failures; do not retry them as network failures.
+            if matches!(
+                error,
+                QwenMTClientError::RequestFailed { status_code: 0, message }
+                    if matches!(
+                        message.as_str(),
+                        "gemini_transcribe_protocol_invalid"
+                            | "gemini_transcribe_session_rejected"
+                            | "xai_stt_protocol_invalid"
+                            | "xai_stt_session_rejected"
+                            | "custom_speech_protocol_invalid"
+                            | "custom_speech_session_rejected"
+                    )
+            ) {
+                return "provider_error";
+            }
             if error.is_authentication_failure() {
                 return "credential_authentication_failed";
             }
@@ -1199,5 +1232,65 @@ mod tests {
             TranslationClient::new(&configuration, events).unwrap(),
             TranslationClient::BaiduTranslate(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn provider_factory_attaches_simplified_chinese_normalization_policy() {
+        let zh_to_en = LiveTranslationConfiguration::for_provider(
+            ProviderKind::GoogleGeminiLive,
+            "gemini-test-not-real",
+            SourceLanguage::Automatic,
+            TargetLanguage::English,
+            TranslationMode::Turbo,
+        );
+        let (events, mut receiver) = provider_event_channel();
+        let _client = TranslationClient::new_without_network(&zh_to_en, events.clone()).unwrap();
+        events
+            .send(
+                crate::core::protocols::live_translate::LiveTranslateServerEvent::SubtitleFinalPair {
+                    source: "然後我們繼續討論這個問題。".into(),
+                    language: None,
+                    translation: "Then we continue discussing this issue.".into(),
+                },
+            )
+            .unwrap();
+        let delivered = receiver.recv().await.unwrap();
+        assert_eq!(
+            delivered,
+            crate::core::protocols::live_translate::LiveTranslateServerEvent::SubtitleFinalPair {
+                source: "然后我们继续讨论这个问题。".into(),
+                language: None,
+                translation: "Then we continue discussing this issue.".into(),
+            }
+        );
+
+        let trad_target = LiveTranslationConfiguration::for_provider(
+            ProviderKind::GoogleGeminiLive,
+            "gemini-test-not-real",
+            SourceLanguage::Automatic,
+            TargetLanguage::TraditionalChinese,
+            TranslationMode::Turbo,
+        );
+        let (trad_events, mut trad_receiver) = provider_event_channel();
+        let _client =
+            TranslationClient::new_without_network(&trad_target, trad_events.clone()).unwrap();
+        trad_events
+            .send(
+                crate::core::protocols::live_translate::LiveTranslateServerEvent::SubtitleFinalPair {
+                    source: "這個問題很重要。".into(),
+                    language: None,
+                    translation: "這個問題很重要。".into(),
+                },
+            )
+            .unwrap();
+        let trad_delivered = trad_receiver.recv().await.unwrap();
+        assert_eq!(
+            trad_delivered,
+            crate::core::protocols::live_translate::LiveTranslateServerEvent::SubtitleFinalPair {
+                source: "這個問題很重要。".into(),
+                language: None,
+                translation: "這個問題很重要。".into(),
+            }
+        );
     }
 }

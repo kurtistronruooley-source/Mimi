@@ -4,7 +4,7 @@
 //! stereo f32) is resampled to the provider rate, mixed to mono, and
 //! quantized to PCM16.
 
-use super::windows_capture_worker::{Worker, WorkerSlot};
+use super::windows_capture_worker::{SilenceTailPadder, Worker, WorkerSlot};
 use crate::audio::send_pipeline::{AudioIngress, AudioIngressError};
 use crate::audio::streaming_resampler::StreamingPcm16Resampler;
 use crate::audio::{
@@ -32,6 +32,7 @@ struct WindowsWorkerState {
     current_device: Mutex<Option<String>>,
     activity: Arc<Mutex<AudioActivity>>,
     validated_at: Mutex<Option<Instant>>,
+    silence_tail: Mutex<SilenceTailPadder>,
 }
 
 type CaptureWorker = Worker<WindowsWorkerState>;
@@ -241,6 +242,19 @@ fn run_capture(
         // with short cancellation checks instead of a one-second stop delay.
         let next_scan = Instant::now() + Duration::from_secs(1);
         while Instant::now() < next_scan && !worker.cancelled() && !failure.has_reported() {
+            if worker.data.active.load(Ordering::SeqCst) {
+                let frame = worker
+                    .data
+                    .silence_tail
+                    .lock()
+                    .unwrap()
+                    .poll_silence_frame(format.sample_rate_hz, Instant::now());
+                if let Some(silence) = frame {
+                    if ingress.try_send_processed(silence).is_err() {
+                        worker.data.silence_tail.lock().unwrap().cancel();
+                    }
+                }
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
         if worker.cancelled() || failure.has_reported() {
@@ -406,7 +420,7 @@ fn build_f32_input_stream(
                 if worker.cancelled() || !worker.data.active.load(Ordering::SeqCst) {
                     return;
                 }
-                process_frames_f32(data, &processor, &audio_ingress, &failure_tx);
+                process_frames_f32(data, &processor, &audio_ingress, &failure_tx, &worker);
             },
             move |_error| {
                 if !worker_for_error.cancelled() && live.load(Ordering::SeqCst) {
@@ -443,7 +457,7 @@ where
                 if worker.cancelled() || !worker.data.active.load(Ordering::SeqCst) {
                     return;
                 }
-                process_frames(data, &processor, &audio_ingress, &failure_tx);
+                process_frames(data, &processor, &audio_ingress, &failure_tx, &worker);
             },
             move |_error| {
                 if !worker_for_error.cancelled() && live.load(Ordering::SeqCst) {
@@ -476,7 +490,7 @@ fn build_i24_input_stream(
                 if worker.cancelled() || !worker.data.active.load(Ordering::SeqCst) {
                     return;
                 }
-                process_frames_i24(data, &processor, &audio_ingress, &failure_tx);
+                process_frames_i24(data, &processor, &audio_ingress, &failure_tx, &worker);
             },
             move |_error| {
                 if !worker_for_error.cancelled() && live.load(Ordering::SeqCst) {
@@ -495,6 +509,7 @@ fn process_frames_f32(
     processor: &Arc<Mutex<WindowsAudioProcessor>>,
     audio_ingress: &AudioIngress,
     failure_tx: &CaptureFailureSender,
+    worker: &CaptureWorker,
 ) {
     if failure_tx.has_reported() {
         return;
@@ -513,7 +528,7 @@ fn process_frames_f32(
         return;
     };
     drop(processor);
-    emit_buffers(buffers, audio_ingress, failure_tx);
+    emit_buffers(buffers, audio_ingress, failure_tx, worker);
 }
 
 fn process_frames<T>(
@@ -521,6 +536,7 @@ fn process_frames<T>(
     processor: &Arc<Mutex<WindowsAudioProcessor>>,
     audio_ingress: &AudioIngress,
     failure_tx: &CaptureFailureSender,
+    worker: &CaptureWorker,
 ) where
     T: Sample,
     f32: FromSample<T>,
@@ -530,6 +546,7 @@ fn process_frames<T>(
         processor,
         audio_ingress,
         failure_tx,
+        worker,
         normalize_samples::<T>,
     );
 }
@@ -539,12 +556,14 @@ fn process_frames_i24(
     processor: &Arc<Mutex<WindowsAudioProcessor>>,
     audio_ingress: &AudioIngress,
     failure_tx: &CaptureFailureSender,
+    worker: &CaptureWorker,
 ) {
     process_converted_frames(
         data,
         processor,
         audio_ingress,
         failure_tx,
+        worker,
         normalize_wasapi_i24_samples,
     );
 }
@@ -554,6 +573,7 @@ fn process_converted_frames<T>(
     processor: &Arc<Mutex<WindowsAudioProcessor>>,
     audio_ingress: &AudioIngress,
     failure_tx: &CaptureFailureSender,
+    worker: &CaptureWorker,
     normalize: impl FnOnce(&[T], &mut Vec<f32>),
 ) {
     if failure_tx.has_reported() {
@@ -582,7 +602,7 @@ fn process_converted_frames<T>(
         return;
     };
     drop(processor);
-    emit_buffers(buffers, audio_ingress, failure_tx);
+    emit_buffers(buffers, audio_ingress, failure_tx, worker);
 }
 
 fn normalize_samples<T>(data: &[T], output: &mut Vec<f32>)
@@ -613,8 +633,11 @@ fn emit_buffers(
     buffers: Vec<Vec<u8>>,
     audio_ingress: &AudioIngress,
     failure_tx: &CaptureFailureSender,
+    worker: &CaptureWorker,
 ) {
+    let now = Instant::now();
     for pcm in buffers {
+        worker.data.silence_tail.lock().unwrap().observe_pcm(&pcm, now);
         match audio_ingress.try_send(pcm) {
             Ok(()) => {}
             Err(AudioIngressError::Backpressure) => {

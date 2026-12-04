@@ -65,17 +65,54 @@ pub async fn speech_play(state: State<'_, AppState>, reference: String) -> Resul
         .await
 }
 
+fn detect_selection_language(text: &str, fallback: &str) -> String {
+    let mut has_han = false;
+    let mut has_kana = false;
+    let mut has_hangul = false;
+    let mut has_cyrillic = false;
+    let mut has_latin = false;
+    for ch in text.chars() {
+        if ('\u{3040}'..='\u{30FF}').contains(&ch) {
+            has_kana = true;
+        } else if ('\u{AC00}'..='\u{D7AF}').contains(&ch)
+            || ('\u{1100}'..='\u{11FF}').contains(&ch)
+        {
+            has_hangul = true;
+        } else if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
+            has_han = true;
+        } else if ('\u{0400}'..='\u{04FF}').contains(&ch) {
+            has_cyrillic = true;
+        } else if ch.is_ascii_alphabetic() {
+            has_latin = true;
+        }
+    }
+    if has_kana {
+        "ja".into()
+    } else if has_hangul {
+        "ko".into()
+    } else if has_han {
+        "zh".into()
+    } else if has_cyrillic {
+        "ru".into()
+    } else if has_latin {
+        "en".into()
+    } else {
+        fallback.into()
+    }
+}
+
 #[tauri::command]
 pub async fn speech_play_text(
     state: State<'_, AppState>,
     text: String,
 ) -> Result<(), String> {
     state.session.authorization.ensure_translation()?;
-    let language = serde_json::to_value(state.settings.preferences().target_language)
+    let fallback_language = serde_json::to_value(state.settings.preferences().target_language)
         .ok()
         .and_then(|value| value.as_str().map(str::to_owned))
         .filter(|value| !matches!(value.as_str(), "original" | "auto" | "zh_en"))
         .unwrap_or_else(|| "zh".into());
+    let language = detect_selection_language(&text, &fallback_language);
     state
         .session
         .speech
@@ -131,6 +168,17 @@ pub async fn authorization_takeover(
 pub async fn authorization_logout(state: State<'_, AppState>) -> Result<(), String> {
     state.session.authorization.logout(&state.session).await;
     Ok(())
+}
+
+#[tauri::command]
+pub async fn authorization_switch_proxy_node(
+    state: State<'_, AppState>,
+) -> Result<crate::local_proxy::ProxyStatusSnapshot, String> {
+    state
+        .session
+        .authorization
+        .switch_proxy_node(&state.session)
+        .await
 }
 
 #[tauri::command]
@@ -423,6 +471,8 @@ pub struct SettingsSnapshotPayload {
     pub subtitle_blends_with_background: bool,
     pub immersive_speech_only: bool,
     pub selection_speech_mode: bool,
+    pub immersive_text_style: crate::settings_store::ImmersiveTextStyle,
+    pub immersive_text_bold: bool,
     #[serde(rename = "isOverlayLocked")]
     pub is_overlay_locked: bool,
     #[serde(rename = "uiLanguage")]
@@ -1176,9 +1226,10 @@ mod tests {
             .split("[[permission]]")
             .find(|entry| entry.contains("identifier = \"app-overlay-control\""))
             .unwrap();
-        assert!(!permission.contains("\"session_toggle_paused\""));
+        assert!(permission.contains("\"session_toggle_paused\""));
+        assert!(permission.contains("\"session_clear_subtitles\""));
         assert!(permission.contains("\"session_start\""));
-        assert!(!permission.contains("\"session_stop\""));
+        assert!(permission.contains("\"session_stop\""));
         let capability: serde_json::Value =
             serde_json::from_str(include_str!("../capabilities/overlay-control.json")).unwrap();
         assert_eq!(
@@ -1544,6 +1595,8 @@ mod tests {
             subtitle_blends_with_background: false,
             immersive_speech_only: false,
             selection_speech_mode: false,
+            immersive_text_style: Default::default(),
+            immersive_text_bold: true,
             is_overlay_locked: false,
             ui_language: None,
             retain_session_history: false,
@@ -1892,6 +1945,8 @@ impl SettingsSnapshotPayload {
             subtitle_blends_with_background: prefs.subtitle_blends_with_background,
             immersive_speech_only: prefs.immersive_speech_only,
             selection_speech_mode: prefs.selection_speech_mode,
+            immersive_text_style: prefs.immersive_text_style,
+            immersive_text_bold: prefs.immersive_text_bold,
             is_overlay_locked: prefs.overlay_locked,
             ui_language: prefs.ui_language,
             retain_session_history: prefs.retain_session_history,
@@ -1934,6 +1989,8 @@ pub struct SettingsDraft {
     pub subtitle_blends_with_background: Option<bool>,
     pub immersive_speech_only: Option<bool>,
     pub selection_speech_mode: Option<bool>,
+    pub immersive_text_style: Option<crate::settings_store::ImmersiveTextStyle>,
+    pub immersive_text_bold: Option<bool>,
     pub is_overlay_locked: Option<bool>,
     pub ui_language: Option<String>,
     pub retain_session_history: Option<bool>,
@@ -2497,6 +2554,8 @@ fn apply_settings_draft_guarded(
         || draft.subtitle_blends_with_background.is_some()
         || draft.immersive_speech_only.is_some()
         || draft.selection_speech_mode.is_some()
+        || draft.immersive_text_style.is_some()
+        || draft.immersive_text_bold.is_some()
         || draft.is_overlay_locked.is_some()
         || draft.ui_language.is_some()
         || draft.retain_session_history.is_some()
@@ -2623,6 +2682,12 @@ fn apply_settings_draft_guarded(
             if let Some(enabled) = draft.selection_speech_mode {
                 prefs.selection_speech_mode = enabled;
             }
+            if let Some(style) = draft.immersive_text_style {
+                prefs.immersive_text_style = style;
+            }
+            if let Some(bold) = draft.immersive_text_bold {
+                prefs.immersive_text_bold = bold;
+            }
             if let Some(locked) = draft.is_overlay_locked {
                 prefs.overlay_locked = locked;
             }
@@ -2685,6 +2750,7 @@ fn apply_settings_draft_guarded(
                 preferences.overlay_locked,
                 preferences.subtitle_blends_with_background,
                 preferences.immersive_speech_only,
+                preferences.selection_speech_mode,
             ),
             preferences.subtitle_blends_with_background,
         );
@@ -3116,6 +3182,14 @@ pub async fn session_switch_target_language(
 }
 
 #[tauri::command]
+pub async fn session_switch_microphone_target_language(
+    state: State<'_, AppState>,
+    language: TargetLanguage,
+) -> Result<(), String> {
+    state.session.switch_microphone_target_language(language).await
+}
+
+#[tauri::command]
 pub async fn session_switch_translation_mode(
     state: State<'_, AppState>,
     mode: TranslationMode,
@@ -3144,6 +3218,7 @@ pub fn overlay_set_collapsed(
             preferences.overlay_locked,
             preferences.subtitle_blends_with_background,
             preferences.immersive_speech_only,
+            preferences.selection_speech_mode,
         ),
         preferences.subtitle_blends_with_background,
     );
@@ -3177,6 +3252,7 @@ pub fn overlay_set_locked(
             locked,
             preferences.subtitle_blends_with_background,
             preferences.immersive_speech_only,
+            preferences.selection_speech_mode,
         ),
         preferences.subtitle_blends_with_background,
     );

@@ -1,15 +1,15 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
 import { effectiveUiLanguage, I18N, subscribeUiLanguage } from "../../lib/i18n";
 import { subtitleFontFamily } from "../../lib/subtitleFont";
-import { IMMERSIVE_TEXT_SHADOW, subtitleLineHeight, subtitleTextStyle } from "../../lib/subtitleTypography";
-import type { SettingsSnapshot, SubtitleAlignment, SubtitleColor } from "../../lib/types";
+import { immersiveBackdropStyle, immersiveTextShadow, subtitleLineHeight, subtitleTextStyle } from "../../lib/subtitleTypography";
+import type { ImmersiveTextStyle, SettingsSnapshot, SubtitleAlignment, SubtitleColor } from "../../lib/types";
 import { observeTimelineResize } from "./timelineResize";
-import { TimelineScroll } from "./timelineScroll";
+import { hitsVerticalScrollbar, TimelineScroll } from "./timelineScroll";
 import { Icon } from "../../components/Icon";
 import { compactRepetition } from "./compactRepetition";
-import { CaptionSpeaker } from "./CaptionSpeaker";
+import { CaptionSpeaker, SpeechStatusIcon } from "./CaptionSpeaker";
 import "./caption-speech.css";
-import { speechPlayText } from "../../lib/speech";
+import { observeSpeech, speechPlayText, speechStop, useSpeechState } from "../../lib/speech";
 import { isTauri } from "../../lib/ipc";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -49,9 +49,15 @@ interface TimelineProps {
   microphoneColor?: SubtitleColor;
   /** Preserve cross-source reference styling when each source has its own viewport. */
   hasMixedSources?: boolean;
+  /** Partitioned source lanes already display a header; omit per-row source icons. */
+  hideSourceBadge?: boolean;
   /** Display-only sentence breaks belong to the Gemini live tail. */
   preserveLiveLineBreaks?: boolean;
   blendsWithBackground?: boolean;
+  /** Immersive legibility treatment: crisp outline or per-line backdrop. */
+  immersiveTextStyle?: ImmersiveTextStyle;
+  /** Whether immersive captions render in bold or regular weight. */
+  immersiveTextBold?: boolean;
   /** In immersive mode, leave only caption speaker buttons interactive. */
   immersiveSpeechOnly?: boolean;
   selectionSpeechMode?: boolean;
@@ -70,6 +76,7 @@ type SelectionGesture = {
   target: HTMLElement;
   moved: boolean;
   longPress: boolean;
+  doubleClick: boolean;
   timer: number;
 };
 
@@ -98,6 +105,8 @@ export const Timeline = memo(function Timeline({
   color,
   displayMode,
   blendsWithBackground = false,
+  immersiveTextStyle = "outline",
+  immersiveTextBold = true,
   immersiveSpeechOnly = false,
   selectionSpeechMode = false,
   motionEnabled = true,
@@ -107,6 +116,7 @@ export const Timeline = memo(function Timeline({
   keepTextOpaque = false,
   microphoneColor = "yellow",
   hasMixedSources,
+  hideSourceBadge = false,
   preserveLiveLineBreaks = false,
   followTailRequest = 0,
   onReadingHistoryChange,
@@ -147,15 +157,40 @@ export const Timeline = memo(function Timeline({
   const measureTranslation = useCallback((height: number) => measureLane("translation", height), [measureLane]);
   const resolvedFontFamily = useMemo(() => subtitleFontFamily(fontFamily), [fontFamily]);
   const touchStartYRef = useRef<number | null>(null);
+  const scrollbarPress = useRef<{ id: number; y: number } | null>(null);
   const tight = viewportHeight !== null && viewportHeight < 80;
   const laneGap = tight ? 1 : LANE_GAP;
   const paddingTop = tight ? 0 : blendsWithBackground ? IMMERSIVE_BLOCK_GAP : BLOCK_PADDING_Y;
   const paddingBottom = tight ? 1 : LAST_BLOCK_PADDING_Y;
   const selectionRef = useRef<SelectionGesture | null>(null);
+  const lastTapRef = useRef<{ time: number; x: number; y: number; target: HTMLElement | null }>({
+    time: 0,
+    x: 0,
+    y: 0,
+    target: null,
+  });
   const nativeSelectionRef = useRef<NativeSelectionGesture | null>(null);
   const [nativeInputError, setNativeInputError] = useState(false);
   const [selectedSpeechText, setSelectedSpeechText] = useState("");
   const [selectedSpeechPoint, setSelectedSpeechPoint] = useState({ x: 0, y: 0 });
+  const [playingSelectionText, setPlayingSelectionText] = useState("");
+  const speechState = useSpeechState();
+  // Normal mode always supports drag/double-click selection and popup speech
+  // regardless of selectionSpeechMode; immersive mode enables it when
+  // selectionSpeechMode is turned on.
+  const interactiveSelectionEnabled = !blendsWithBackground || selectionSpeechMode;
+  const selectionReferenceActive = Boolean(
+    selectedSpeechText &&
+    playingSelectionText === selectedSpeechText &&
+    speechState.reference?.startsWith("selection:"),
+  );
+  const selectionSynthesizing = selectionReferenceActive && speechState.phase === "loading";
+  const selectionPlaying = selectionReferenceActive && speechState.phase === "playing";
+  const selectionSpeechActive = selectionSynthesizing || selectionPlaying;
+
+  useEffect(() => {
+    observeSpeech();
+  }, []);
 
   const selectableTarget = useCallback((target: EventTarget | null): HTMLElement | null => {
     if (!(target instanceof Element) || !containerRef.current?.contains(target)) return null;
@@ -170,23 +205,36 @@ export const Timeline = memo(function Timeline({
     selectionRef.current = null;
   }, []);
 
-  const readSelectedText = useCallback((target: HTMLElement) => {
+  const readSelectedText = useCallback((target: HTMLElement, playImmediately = false) => {
     const selection = window.getSelection();
     if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return;
+    const range = selection.getRangeAt(0);
     const anchor = selection.anchorNode instanceof Element ? selection.anchorNode : selection.anchorNode?.parentElement;
     const focus = selection.focusNode instanceof Element ? selection.focusNode : selection.focusNode?.parentElement;
     const anchorCaption = anchor?.closest<HTMLElement>("[data-caption-selectable]");
     const focusCaption = focus?.closest<HTMLElement>("[data-caption-selectable]");
-    if (!anchorCaption || !focusCaption || anchorCaption !== focusCaption || anchorCaption !== target) return;
+    const rangeIntersectsTarget = range.intersectsNode(target);
+    if (anchorCaption !== target && focusCaption !== target && !rangeIntersectsTarget) return;
+    if (anchorCaption && focusCaption && anchorCaption !== focusCaption) return;
     const text = selection.toString().replace(/\s+/g, " ").trim();
     if (!text || text.length > 1000) return;
-    if (selectionSpeechMode) {
+    if (interactiveSelectionEnabled) {
       setSelectedSpeechText(text);
-      const rect = target.getBoundingClientRect();
-      setSelectedSpeechPoint({ x: Math.min(Math.max(8, rect.left + rect.width / 2), window.innerWidth - 120), y: Math.max(8, rect.top - 42) });
+      const rangeRect = range.getBoundingClientRect?.();
+      const baseRect = rangeRect && (rangeRect.width > 0 || rangeRect.height > 0) ? rangeRect : target.getBoundingClientRect();
+      const x = Math.min(Math.max(24, baseRect.left + baseRect.width / 2), window.innerWidth - 24);
+      const y = baseRect.top >= 44
+        ? baseRect.top - 36
+        : Math.min(Math.max(8, window.innerHeight - 38), baseRect.bottom + 6);
+      setSelectedSpeechPoint({ x, y });
+      if (playImmediately) {
+        setPlayingSelectionText(text);
+        void speechPlayText(text).catch(() => {});
+      }
+    } else if (playImmediately) {
       void speechPlayText(text).catch(() => {});
-    } else void speechPlayText(text).catch(() => {});
-  }, [selectionSpeechMode]);
+    }
+  }, [interactiveSelectionEnabled]);
 
   const caretRangeAtPoint = useCallback((x: number, y: number): Range | null => {
     const documentWithCaret = document as Document & {
@@ -203,10 +251,21 @@ export const Timeline = memo(function Timeline({
     return range;
   }, []);
 
+  const caretRangeInTarget = useCallback((x: number, y: number, target: HTMLElement): Range | null => {
+    const direct = caretRangeAtPoint(x, y);
+    if (direct && target.contains(direct.startContainer)) return direct;
+    const rect = target.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const clampedX = Math.min(Math.max(x, rect.left + 2), rect.right - 2);
+    const clampedY = Math.min(Math.max(y, rect.top + 2), rect.bottom - 2);
+    const clamped = caretRangeAtPoint(clampedX, clampedY);
+    return clamped && target.contains(clamped.startContainer) ? clamped : null;
+  }, [caretRangeAtPoint]);
+
   const selectRangeBetweenPoints = useCallback((startX: number, startY: number, endX: number, endY: number, target: HTMLElement) => {
-    const start = caretRangeAtPoint(startX, startY);
-    const end = caretRangeAtPoint(endX, endY);
-    if (!start || !end || !target.contains(start.startContainer) || !target.contains(end.startContainer)) return;
+    const start = caretRangeInTarget(startX, startY, target);
+    const end = caretRangeInTarget(endX, endY, target);
+    if (!start || !end) return;
     const selection = window.getSelection();
     if (!selection) return;
     const range = document.createRange();
@@ -224,43 +283,67 @@ export const Timeline = memo(function Timeline({
       // A caption can be replaced while the native gesture is in flight.
       selection.removeAllRanges();
     }
-  }, [caretRangeAtPoint]);
+  }, [caretRangeInTarget]);
 
   const selectWordAtPoint = useCallback((x: number, y: number, target: HTMLElement) => {
-    const range = caretRangeAtPoint(x, y);
+    const range = caretRangeInTarget(x, y, target);
     const node = range?.startContainer;
     if (!range || !node || !target.contains(node)) return;
-    const textNode = node.nodeType === Node.TEXT_NODE ? node : node.firstChild;
+    let textNode: Node | null = node;
+    while (textNode && textNode.nodeType !== Node.TEXT_NODE) {
+      textNode = textNode.firstChild;
+    }
     if (!textNode || textNode.nodeType !== Node.TEXT_NODE) return;
     const text = textNode.textContent ?? "";
     const offset = Math.min(range.startOffset, text.length);
+    const stopRe = /[，。！？；：、“”‘’（）《》、,.!?;:\s]/;
     let start = offset;
     let end = offset;
-    while (start > 0 && !/\s/.test(text[start - 1] ?? "")) start -= 1;
-    while (end < text.length && !/\s/.test(text[end] ?? "")) end += 1;
+    while (start > 0 && !stopRe.test(text[start - 1] ?? "")) start -= 1;
+    while (end < text.length && !stopRe.test(text[end] ?? "")) end += 1;
     if (start === end) return;
     const word = document.createRange();
     word.setStart(textNode, start); word.setEnd(textNode, end);
     const selection = window.getSelection();
     selection?.removeAllRanges(); selection?.addRange(word);
-  }, [caretRangeAtPoint]);
+  }, [caretRangeInTarget]);
 
   const beginSelection = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
-    if ((blendsWithBackground && immersiveSpeechOnly && !selectionSpeechMode) || event.button !== 0 || !selectionSpeechMode) return;
+    if (event.target instanceof Element && event.target.closest(".selection-speech-button, .caption-speaker-wrap")) {
+      return;
+    }
+    if ((blendsWithBackground && immersiveSpeechOnly && !selectionSpeechMode) || event.button !== 0 || !interactiveSelectionEnabled) return;
     const target = selectableTarget(event.target);
-    if (!target) return;
+    if (!target) {
+      setSelectedSpeechText("");
+      return;
+    }
+    const now = performance.now();
+    const prevTap = lastTapRef.current;
+    const isDoubleClick = event.detail >= 2 || (
+      prevTap.target === target &&
+      now - prevTap.time <= 380 &&
+      Math.hypot(event.clientX - prevTap.x, event.clientY - prevTap.y) <= 12
+    );
+    lastTapRef.current = isDoubleClick
+      ? { time: 0, x: 0, y: 0, target: null }
+      : { time: now, x: event.clientX, y: event.clientY, target };
     const timer = window.setTimeout(() => {
       const gesture = selectionRef.current;
       if (!gesture || gesture.pointerId !== event.pointerId) return;
       gesture.longPress = true;
-      selectWordAtPoint(gesture.startX, gesture.startY, gesture.target);
+      const currentSelection = window.getSelection();
+      if (!currentSelection || currentSelection.isCollapsed) {
+        selectWordAtPoint(gesture.startX, gesture.startY, gesture.target);
+      }
     }, 450);
-    window.getSelection()?.removeAllRanges();
+    if (!isDoubleClick) {
+      window.getSelection()?.removeAllRanges();
+    }
     setSelectedSpeechText("");
-    selectionRef.current = { pointerId: event.pointerId, startedAt: performance.now(), startX: event.clientX,
-      startY: event.clientY, target, moved: false, longPress: false, timer };
-    event.stopPropagation();
-  }, [blendsWithBackground, immersiveSpeechOnly, selectionSpeechMode, selectableTarget, selectWordAtPoint]);
+    selectionRef.current = { pointerId: event.pointerId, startedAt: now, startX: event.clientX,
+      startY: event.clientY, target, moved: false, longPress: false, doubleClick: isDoubleClick, timer };
+  }, [blendsWithBackground, immersiveSpeechOnly, selectionSpeechMode, interactiveSelectionEnabled, selectableTarget, selectWordAtPoint]);
 
   const moveSelection = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     const gesture = selectionRef.current;
@@ -273,7 +356,6 @@ export const Timeline = memo(function Timeline({
       }
       selectRangeBetweenPoints(gesture.startX, gesture.startY, event.clientX, event.clientY, gesture.target);
     }
-    event.stopPropagation();
   }, [selectRangeBetweenPoints]);
 
   const finishSelection = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
@@ -281,20 +363,48 @@ export const Timeline = memo(function Timeline({
     if (!gesture || gesture.pointerId !== event.pointerId) return;
     window.clearTimeout(gesture.timer);
     selectionRef.current = null;
-    if (gesture.longPress || gesture.moved) window.setTimeout(() => readSelectedText(gesture.target), 0);
+    if (gesture.doubleClick && !gesture.moved) {
+      const currentSelection = window.getSelection();
+      if (!currentSelection || currentSelection.isCollapsed) {
+        selectWordAtPoint(event.clientX, event.clientY, gesture.target);
+      }
+    }
+    window.setTimeout(() => readSelectedText(gesture.target, false), 0);
     event.stopPropagation();
-  }, [readSelectedText]);
+  }, [readSelectedText, selectWordAtPoint]);
+
+  const handleDoubleClick = useCallback((event: ReactMouseEvent<HTMLDivElement>) => {
+    if (!interactiveSelectionEnabled) return;
+    const target = selectableTarget(event.target);
+    if (!target) return;
+    const currentSelection = window.getSelection();
+    if (!currentSelection || currentSelection.isCollapsed) {
+      selectWordAtPoint(event.clientX, event.clientY, target);
+    }
+    window.setTimeout(() => readSelectedText(target, false), 0);
+  }, [interactiveSelectionEnabled, selectableTarget, selectWordAtPoint, readSelectedText]);
+
+  useEffect(() => {
+    if (!interactiveSelectionEnabled) {
+      clearSelectionGesture();
+      nativeSelectionRef.current = null;
+      window.getSelection()?.removeAllRanges();
+      setSelectedSpeechText("");
+    }
+  }, [interactiveSelectionEnabled, clearSelectionGesture]);
 
   useEffect(() => () => clearSelectionGesture(), [clearSelectionGesture]);
 
-  // Streaming replacements and reconnects can invalidate DOM ranges. Never
-  // let a native gesture or a pending speech request outlive the caption
-  // projection it was created against.
+  // Reconnects or clearing subtitles can invalidate DOM ranges. Preserve an
+  // active selection while live text streams in unless the selected caption
+  // node itself was removed from the DOM.
   useEffect(() => {
+    const activeTarget = nativeSelectionRef.current?.target ?? selectionRef.current?.target;
+    if (blocks.length > 0 && (!activeTarget || activeTarget.isConnected)) return;
     nativeSelectionRef.current = null;
     window.getSelection()?.removeAllRanges();
     setSelectedSpeechText("");
-  }, [blockLayoutKey, lastTextLength]);
+  }, [blockLayoutKey, blocks.length]);
 
   useEffect(() => {
     if (!isTauri || !blendsWithBackground || (immersiveSpeechOnly && !selectionSpeechMode)) return;
@@ -396,18 +506,38 @@ export const Timeline = memo(function Timeline({
   useLayoutEffect(() => () => onReadingHistoryChange?.(false), [onReadingHistoryChange]);
 
   useEffect(() => {
-    // Pointer release can happen outside the subtitle viewport after a click
-    // interrupted its glide. Do not leave automatic following suspended.
-    const release = () => { if (containerRef.current) scroll.pointerUp(containerRef.current); };
-    window.addEventListener("pointerup", release);
-    window.addEventListener("pointercancel", release);
+    // A thumb can be released outside this viewport, before its last scroll event.
+    const release = (event: Event) => {
+      const element = containerRef.current;
+      if (element) {
+        const press = scrollbarPress.current;
+        const pointer = event.type === "blur" ? null : event as PointerEvent;
+        if (!press || pointer?.pointerId === undefined || pointer.pointerId === press.id) {
+          scrollbarPress.current = null;
+          const releasedDownGutter = !!(press && pointer?.type === "pointerup" && pointer.pointerType === "mouse" &&
+            pointer.button === 0 && pointer.clientY > press.y &&
+            hitsVerticalScrollbar(element, pointer.clientX, pointer.clientY));
+          const wasDraggingScrollbar = scroll.isDraggingScrollbar();
+          scroll.pointerUp(element, releasedDownGutter);
+          if (wasDraggingScrollbar) setReadingHistory(!scroll.isFollowing());
+        }
+      }
+      const gesture = selectionRef.current;
+      if (gesture) {
+        window.clearTimeout(gesture.timer);
+        selectionRef.current = null;
+        window.setTimeout(() => readSelectedText(gesture.target, false), 0);
+      }
+    };
+    window.addEventListener("pointerup", release, true);
+    window.addEventListener("pointercancel", release, true);
     window.addEventListener("blur", release);
     return () => {
-      window.removeEventListener("pointerup", release);
-      window.removeEventListener("pointercancel", release);
+      window.removeEventListener("pointerup", release, true);
+      window.removeEventListener("pointercancel", release, true);
       window.removeEventListener("blur", release);
     };
-  }, [scroll]);
+  }, [scroll, setReadingHistory, readSelectedText]);
 
   useLayoutEffect(() => {
     if (containerRef.current) scroll.reflow(containerRef.current);
@@ -440,7 +570,7 @@ export const Timeline = memo(function Timeline({
     // effect in the same render. Real subsequent text still follows the tail.
     if (modeChangedRef.current) { modeChangedRef.current = false; return; }
     scroll.contentChanged(element, newBlock && motionEnabled ? "smooth" : "instant", motionEnabled);
-  }, [blocks.length, lastTextLength, fontSize, fontFamily, alignment, blendsWithBackground, motionEnabled, displayMode, scroll]);
+  }, [blocks.length, lastTextLength, fontSize, fontFamily, alignment, blendsWithBackground, immersiveTextStyle, immersiveTextBold, motionEnabled, displayMode, scroll]);
 
   useLayoutEffect(() => {
     const element = containerRef.current;
@@ -459,6 +589,7 @@ export const Timeline = memo(function Timeline({
       ref={containerRef}
       tabIndex={0}
       onWheel={(event) => {
+        scroll.finishScrollbarRelease();
         if (event.deltaY < 0) {
           scroll.beginReading(event.currentTarget);
           setReadingHistory(true);
@@ -474,6 +605,7 @@ export const Timeline = memo(function Timeline({
       onPointerMoveCapture={moveSelection}
       onPointerUpCapture={finishSelection}
       onPointerCancelCapture={finishSelection}
+      onDoubleClick={handleDoubleClick}
       onTouchStart={(event) => {
         touchStartYRef.current = event.touches[0]?.clientY ?? null;
         scroll.endUserIntent();
@@ -493,11 +625,15 @@ export const Timeline = memo(function Timeline({
       }}
       onTouchEnd={() => { touchStartYRef.current = null; scroll.endUserIntent(); }}
       onTouchCancel={() => { touchStartYRef.current = null; scroll.endUserIntent(); }}
-      onPointerDown={(event) => scroll.pointerDown(event.currentTarget)}
-      onPointerMove={(event) => { if (event.buttons !== 0) scroll.userIntent(event.currentTarget); }}
-      onPointerUp={(event) => scroll.pointerUp(event.currentTarget)}
-      onPointerCancel={(event) => scroll.pointerUp(event.currentTarget)}
+      onPointerDown={(event) => {
+        const scrollbar = event.target === event.currentTarget && event.pointerType === "mouse" &&
+          event.button === 0 && event.isPrimary !== false && hitsVerticalScrollbar(event.currentTarget, event.clientX);
+        scrollbarPress.current = scrollbar ? { id: event.pointerId, y: event.clientY } : null;
+        scroll.pointerDown(event.currentTarget, scrollbar);
+      }}
+      onPointerMove={(event) => { if (event.buttons !== 0) scroll.pointerMove(event.currentTarget); }}
       onKeyDown={(event) => {
+        scroll.finishScrollbarRelease();
         if (event.key === "Home") {
           event.preventDefault();
           scroll.readFromStart(event.currentTarget);
@@ -517,17 +653,22 @@ export const Timeline = memo(function Timeline({
       }}
       onScroll={(event) => {
         scroll.scrolled(event.currentTarget);
-        setReadingHistory(!scroll.isFollowing());
+        // Hiding the reading footer lengthens the track under the held thumb.
+        // Publish the return to live after release, when the track can resize.
+        const following = scroll.isFollowing();
+        if (!following || !scroll.isDraggingScrollbar()) setReadingHistory(!following);
       }}
-      className={`overlay-timeline ${timelineClassName(blendsWithBackground)}`}
+      onScrollEnd={() => scroll.finishScrollbarRelease()}
+      className={`overlay-timeline ${timelineClassName(blendsWithBackground)}${blendsWithBackground && immersiveSpeechOnly ? " overlay-timeline--speech-only" : ""}`}
       style={{
         display: "flex", flexDirection: "column",
         position: "relative",
         overscrollBehavior: "contain", overflowAnchor: "none",
         // Native window hit testing is opened for speaker-only immersive mode
         // so the button can be reached. Keep the timeline itself inert and
-        // opt the speaker wrapper back in via caption-speech.css.
-        pointerEvents: blendsWithBackground && immersiveSpeechOnly ? "none" : undefined,
+        // opt the speaker wrapper back in via caption-speech.css, unless
+        // selection speech mode is active.
+        pointerEvents: blendsWithBackground && immersiveSpeechOnly && !selectionSpeechMode ? "none" : undefined,
       }}
     >
       {nativeInputError && blendsWithBackground && !immersiveSpeechOnly && <span role="alert" style={{ position: "absolute", left: 8, bottom: 6,
@@ -535,11 +676,24 @@ export const Timeline = memo(function Timeline({
         color: "#fff", background: "rgba(40, 40, 40, 0.86)", fontSize: 12 }}>
         选择朗读暂不可用
       </span>}
-      {selectionSpeechMode && selectedSpeechText && <button type="button" aria-label="朗读选中内容"
-        className="selection-speech-button" style={{ left: selectedSpeechPoint.x, top: selectedSpeechPoint.y }}
-        onPointerDown={event => event.stopPropagation()}
-        onClick={() => { void speechPlayText(selectedSpeechText).catch(() => {}); }}>
-        <Icon name="speaker" />
+      {interactiveSelectionEnabled && selectedSpeechText && <button type="button"
+        aria-label={selectionSynthesizing ? "正在合成语音" : selectionPlaying ? "正在播放" : "朗读选中内容"}
+        title={selectionSynthesizing ? "正在合成语音（点击停止）" : selectionPlaying ? "正在播放（点击停止）" : "朗读选中内容"}
+        aria-pressed={selectionSpeechActive}
+        aria-busy={selectionSynthesizing || undefined}
+        className={`selection-speech-button${selectionSynthesizing ? " selection-speech-button--loading" : selectionPlaying ? " selection-speech-button--playing" : ""}`}
+        style={{ left: selectedSpeechPoint.x, top: selectedSpeechPoint.y }}
+        onMouseDown={event => { event.preventDefault(); event.stopPropagation(); }}
+        onPointerDown={event => { event.preventDefault(); event.stopPropagation(); }}
+        onClick={() => {
+          if (selectionSpeechActive) {
+            void speechStop().catch(() => {});
+          } else {
+            setPlayingSelectionText(selectedSpeechText);
+            void speechPlayText(selectedSpeechText).catch(() => {});
+          }
+        }}>
+        <SpeechStatusIcon phase={selectionSynthesizing ? "loading" : selectionPlaying ? "playing" : "idle"} />
       </button>}
       {blocks.map((block, index) => {
         const isLast = index === blocks.length - 1;
@@ -562,8 +716,8 @@ export const Timeline = memo(function Timeline({
         const timestamp = showTimestamps && block.createdAt !== null
           ? block.createdAt : null;
         // Source icons follow the input selection; confirmation times follow
-        // their own preference. Retained microphone rows keep their identity.
-        const showSource = block.audioSource != null && (microphoneEnabled || block.audioSource === "microphone");
+        // their own preference. Partitioned lanes already show a column header.
+        const showSource = !hideSourceBadge && block.audioSource != null && (microphoneEnabled || block.audioSource === "microphone");
         const inlineSource = showSource && timestamp === null
           && (!microphoneEnabled || blockViewportHeight !== null && blockViewportHeight < 80);
         const tintReference = mixedSources && (microphoneEnabled || block.audioSource === "microphone");
@@ -592,7 +746,7 @@ export const Timeline = memo(function Timeline({
           <div
             key={block.id}
             data-utterance-id={block.id}
-            className={entering ? "relative subtitle-block" : "relative"}
+            className={entering ? "relative subtitle-row subtitle-block" : "relative subtitle-row"}
             style={{
               // Short output stays at the reading edge instead of hanging
               // beneath the controls. Auto margin yields to zero once the
@@ -613,7 +767,7 @@ export const Timeline = memo(function Timeline({
               display: "flex", alignItems: "center", gap: 7, height: 18, marginBottom: 4,
               justifyContent: alignment === "center" ? "center" : alignment === "right" ? "flex-end" : "flex-start",
               color: metadataColor,
-              textShadow: blendsWithBackground ? IMMERSIVE_TEXT_SHADOW : undefined,
+              textShadow: blendsWithBackground ? immersiveTextShadow(immersiveTextStyle, 13) : undefined,
             }}>
               {sourceIndicator}
               {timestamp !== null && <time className="subtitle-timestamp" dateTime={new Date(timestamp).toISOString()}
@@ -637,11 +791,13 @@ export const Timeline = memo(function Timeline({
                   color={sourceColor}
                   tintReference={tintReference}
                   blendsWithBackground={blendsWithBackground}
+                  immersiveTextStyle={immersiveTextStyle}
+                  immersiveTextBold={immersiveTextBold}
                   motionEnabled={motionEnabled}
                   entering={entering}
                   keepTextOpaque={keepTextOpaque}
                   preserveLineBreaks={preserveLiveLineBreaks && block.presentation === "live"}
-                  selectable={selectionSpeechMode}
+                  selectable={interactiveSelectionEnabled}
                   onMeasure={isLast ? measureSource : undefined}
                 />
               ) : null}
@@ -657,11 +813,13 @@ export const Timeline = memo(function Timeline({
                   color={sourceColor}
                   tintReference={tintReference}
                   blendsWithBackground={blendsWithBackground}
+                  immersiveTextStyle={immersiveTextStyle}
+                  immersiveTextBold={immersiveTextBold}
                   motionEnabled={motionEnabled}
                   entering={entering}
                   keepTextOpaque={keepTextOpaque}
                   preserveLineBreaks={preserveLiveLineBreaks && block.presentation === "live"}
-                  selectable={selectionSpeechMode}
+                  selectable={interactiveSelectionEnabled}
                   onMeasure={isLast ? measureTranslation : undefined}
                 />
               ) : null}
@@ -700,6 +858,8 @@ interface LaneProps {
   displayMode: SettingsSnapshot["subtitleDisplayMode"];
   color: SubtitleColor;
   blendsWithBackground: boolean;
+  immersiveTextStyle?: ImmersiveTextStyle;
+  immersiveTextBold?: boolean;
   motionEnabled: boolean;
   /** Runs the lane fade only for text that was not on screen before. */
   entering: boolean;
@@ -721,6 +881,8 @@ const Lane = memo(function Lane({
   displayMode,
   color,
   blendsWithBackground,
+  immersiveTextStyle = "outline",
+  immersiveTextBold = true,
   motionEnabled,
   entering,
   hidden = false,
@@ -731,8 +893,10 @@ const Lane = memo(function Lane({
   selectable = false,
 }: LaneProps) {
   const textStyle = subtitleTextStyle({ fontSize, fontFamily, displayMode, kind, color,
-    blendsWithBackground, tintReference, keepTextOpaque, preserveLineBreaks });
+    blendsWithBackground, immersiveTextStyle, immersiveTextBold, tintReference, keepTextOpaque, preserveLineBreaks });
   const lineHeightPx = subtitleLineHeight(textStyle.fontSize);
+  const backdrop = immersiveBackdropStyle(blendsWithBackground, immersiveTextStyle);
+  const content = backdrop ? <span className="subtitle-backdrop" style={backdrop}>{text}</span> : text;
 
   if (lines === null) {
     return (
@@ -744,7 +908,7 @@ const Lane = memo(function Lane({
         style={{ textAlign: alignment, ...textStyle, display: hidden ? "none" : undefined,
           ...(selectable ? { userSelect: "text", cursor: "text" } : {}) }}
       >
-        {text}
+        {content}
       </span>
     );
   }
@@ -762,6 +926,7 @@ const Lane = memo(function Lane({
       hidden={hidden}
       onMeasure={onMeasure}
       selectable={selectable}
+      backdrop={backdrop}
     />
   );
 });
@@ -778,6 +943,7 @@ interface CompactLaneProps {
   onMeasure?: (height: number) => void;
   textStyle: ReturnType<typeof subtitleTextStyle>;
   selectable?: boolean;
+  backdrop?: ReturnType<typeof immersiveBackdropStyle>;
 }
 
 /**
@@ -799,6 +965,7 @@ function CompactLane({
   hidden = false,
   onMeasure,
   selectable = false,
+  backdrop,
 }: CompactLaneProps) {
   // Compact presentation can abbreviate extreme exact repetition. Keep the
   // original text for accessibility and the unabridged reading-mode lane.
@@ -818,11 +985,15 @@ function CompactLane({
       aria-hidden={hidden || undefined}
       hidden={hidden}
       style={{
-        display: hidden ? "none" : undefined,
+        display: hidden ? "none" : "flex",
+        flexDirection: "column",
+        justifyContent: "flex-end",
         position: "relative",
-        // Reserve the limit only until the browser supplies its first layout;
-        // short sentences then take exactly the space their actual lines need.
-        height: innerHeight > 0 ? Math.min(innerHeight, maximumHeight) : maximumHeight,
+        // Before measurement, normal flow gives short text its actual height;
+        // the same bottom-aligned limit already clips long text from the top.
+        // Later measurements retain the existing explicit clipping/glide path.
+        height: innerHeight > 0 ? Math.min(innerHeight, maximumHeight) : undefined,
+        maxHeight: maximumHeight,
         overflow: "hidden",
         ...(selectable ? { userSelect: "text", cursor: "text" } : {}),
       }}
@@ -832,7 +1003,8 @@ function CompactLane({
         className={entering ? "subtitle-lane" : undefined}
         aria-hidden="true"
         style={{
-          position: "absolute",
+          position: innerHeight > 0 ? "absolute" : "relative",
+          flexShrink: 0,
           left: 0,
           right: 0,
           // Text starts on the first line while it fits; once it fills the
@@ -844,7 +1016,7 @@ function CompactLane({
           ...(selectable ? { userSelect: "text", cursor: "text" } : {}),
         }}
       >
-        {displayText}
+        {backdrop ? <span className="subtitle-backdrop" style={backdrop}>{displayText}</span> : displayText}
       </span>
     </div>
   );

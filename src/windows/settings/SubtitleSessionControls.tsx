@@ -6,7 +6,7 @@ import { sessionErrorSettingsTarget } from "../../lib/connectionDiagnostics";
 import { credentialStateForTarget } from "../../lib/providerCapabilities";
 import { useDesktopShortcuts } from "../../lib/useDesktopShortcuts";
 import { selectSessionErrorMessage, selectSessionStatusKind, useStore } from "../../lib/store";
-import { useAuthorization } from "../../lib/authorization";
+import { authorizationSwitchProxyNode, useAuthorization } from "../../lib/authorization";
 import { useSessionAction } from "../overlay/useSessionAction";
 import { SettingsSessionControls } from "./SettingsSessionControls";
 import { useSettingsToast } from "./useSettingsToast";
@@ -99,6 +99,16 @@ export function SubtitleSessionControls({ visible = true, compact = false, onCon
     });
   }, [sessionActionCoordinator, clearResumeFailure]);
 
+  const [switchingProxy, setSwitchingProxy] = useState(false);
+  const switchProxyNode = useCallback(() => {
+    if (switchingProxy) return;
+    setSwitchingProxy(true);
+    void runWithToast(
+      () => authorizationSwitchProxyNode().then(() => undefined),
+      "切换节点失败，请稍后重试。",
+    ).finally(() => setSwitchingProxy(false));
+  }, [switchingProxy, runWithToast]);
+
   return visible ? <SettingsSessionControls
             permissionRequired={permissionRequired}
             compact={compact}
@@ -121,6 +131,9 @@ export function SubtitleSessionControls({ visible = true, compact = false, onCon
             immersive={settings.subtitleBlendsWithBackground}
             immersiveSpeechOnly={settings.immersiveSpeechOnly === true}
             selectionSpeechMode={settings.selectionSpeechMode === true}
+            proxyStatus={authorization?.proxyStatus ?? null}
+            switchingProxy={switchingProxy}
+            onSwitchProxy={switchProxyNode}
             canConfigure={sessionControl.canConfigure}
             actionFailed={sessionActionError}
             nativeShortcuts={nativeShortcuts}

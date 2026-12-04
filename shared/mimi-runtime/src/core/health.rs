@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 pub const SNAPSHOT_PUBLISH_INTERVAL: Duration = Duration::from_millis(60);
 pub const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(10);
-pub const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+pub const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 pub const AUDIO_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 pub const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const PROVIDER_FINISH_TIMEOUT: Duration =

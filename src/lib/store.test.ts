@@ -168,17 +168,17 @@ describe("local preview store", () => {
     ).toBe("present");
   });
 
-  it("defaults sentence dividers off and saves the preview choice without changing the pipeline", async () => {
+  it("defaults sentence dividers on and saves the preview choice without changing the pipeline", async () => {
     const original = useStore.getState().settings;
-    expect(original.showSubtitleDividers).toBe(false);
+    expect(original.showSubtitleDividers).toBe(true);
     try {
-      await useStore.getState().saveSettings({ showSubtitleDividers: true });
-      expect(useStore.getState().settings.showSubtitleDividers).toBe(true);
-      expect(useStore.getState().settings.translationMode).toBe(original.translationMode);
-      await useStore.getState().saveSettings({ fontSize: 19 });
-      expect(useStore.getState().settings.showSubtitleDividers).toBe(true);
       await useStore.getState().saveSettings({ showSubtitleDividers: false });
       expect(useStore.getState().settings.showSubtitleDividers).toBe(false);
+      expect(useStore.getState().settings.translationMode).toBe(original.translationMode);
+      await useStore.getState().saveSettings({ fontSize: 19 });
+      expect(useStore.getState().settings.showSubtitleDividers).toBe(false);
+      await useStore.getState().saveSettings({ showSubtitleDividers: true });
+      expect(useStore.getState().settings.showSubtitleDividers).toBe(true);
     } finally {
       useStore.setState({ settings: original });
     }

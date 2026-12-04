@@ -333,8 +333,8 @@ it("keeps locale, settings, lifecycle, native mode and resize subscriptions live
   await act(async () => setStoredUiLanguage("en"));
   native.width.mockClear(); islandWidth = 230;
   await act(async () => resizeObservers.get(island)?.forEach(callback => callback()));
-  // Zero title scrollWidth, two 8px gaps, and the measured 180px summary action.
-  expect(native.width).toHaveBeenLastCalledWith(426);
+  // Capsule (230px) + 8px gap + zero mocked title scrollWidth.
+  expect(native.width).toHaveBeenLastCalledWith(238);
   await act(async () => publishMode("panel"));
   expect(host.querySelector(".overlay-control-panel")).not.toBeNull();
   await act(async () => publishMode("hidden"));

@@ -13,7 +13,7 @@ import { sourceTargetLabel } from "../../lib/audioSourceLanguages";
 const initial = useStore.getState();
 let host: HTMLDivElement, root: Root;
 let save: ReturnType<typeof vi.fn>;
-let switchSource: ReturnType<typeof vi.fn>, switchTarget: ReturnType<typeof vi.fn>;
+let switchSource: ReturnType<typeof vi.fn>, switchTarget: ReturnType<typeof vi.fn>, switchMicTarget: ReturnType<typeof vi.fn>;
 let settings: SettingsSnapshot;
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -23,7 +23,8 @@ beforeEach(() => {
     profiles: [{ id: "test", name: "Test", provider: "alibabaCloud", credentialState: "present" }], activeProfileId: "test" };
   save = vi.fn().mockResolvedValue(undefined);
   switchSource = vi.fn().mockResolvedValue(undefined); switchTarget = vi.fn().mockResolvedValue(undefined);
-  useStore.setState({ ...initial, settings, saveSettings: save, switchSourceLanguage: switchSource, switchTargetLanguage: switchTarget }, true);
+  switchMicTarget = vi.fn().mockResolvedValue(undefined);
+  useStore.setState({ ...initial, settings, saveSettings: save, switchSourceLanguage: switchSource, switchTargetLanguage: switchTarget, switchMicrophoneTargetLanguage: switchMicTarget }, true);
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);
 });
 afterEach(async () => {
@@ -46,7 +47,7 @@ async function choose(label: string, code: string) {
   await act(async () => option.click());
 }
 
-it("saves the microphone target alone, preserves the system target, and blocks edits during capture", async () => {
+it("saves the microphone target alone, preserves the system target, and allows live edits during capture", async () => {
   settings = { ...settings, microphoneInputAvailable: true, targetLanguage: "zh", microphoneTargetLanguage: "en" };
   await render();
   const label = sourceTargetLabel("microphone");
@@ -56,6 +57,10 @@ it("saves the microphone target alone, preserves the system target, and blocks e
   expect(save).toHaveBeenCalledExactlyOnceWith({ microphoneTargetLanguage: "zh" });
   expect(settings.targetLanguage).toBe("zh");
   await act(() => useStore.setState(state => ({ session: { ...state.session, isActive: true, status: { kind: "listening" } } })));
+  expect(microphone.disabled).toBe(false);
+  await choose(label, "ja");
+  expect(switchMicTarget).toHaveBeenCalledExactlyOnceWith("ja");
+  await act(() => useStore.setState(state => ({ session: { ...state.session, isActive: false, status: { kind: "connecting" } } })));
   expect(microphone.disabled).toBe(true);
 });
 

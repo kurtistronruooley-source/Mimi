@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { Timeline } from "./Timeline";
+import { SourceLanes } from "./SourceLanes";
 import type { SubtitleBlock } from "./overlayModel";
 import type { SubtitleColor } from "../../lib/types";
 
@@ -119,4 +120,31 @@ it.each(["system", "microphone"] as const)("keeps single-source %s color and neu
   expect(html).toContain(audioSource === "microphone" ? "color:rgba(171,205,239,1)" : "color:rgba(18,52,86,1)");
   expect(html.includes("subtitle-audio-source")).toBe(audioSource === "microphone");
   expect(html).toContain("subtitle-timestamp");
+});
+
+it.each([false, true])("keeps partitioned dual lanes white-original + colored-translation in immersive=%s", immersive => {
+  const html = renderToStaticMarkup(
+    <SourceLanes
+      blocks={[
+        block({ id: "sys-1", presentation: "history", audioSource: "system", source: "Hello", translation: "你好" }),
+        block({ id: "mic-1", presentation: "live", audioSource: "microphone", source: "谢谢", translation: "Thanks" }),
+      ]}
+      fontSize={18}
+      alignment="left"
+      color="#123456"
+      microphoneColor="#abcdef"
+      displayMode="bilingual"
+      audioInput="both"
+      blendsWithBackground={immersive}
+    />,
+  ).replaceAll(" ", "");
+  const sysStart = html.indexOf('data-audio-source="system"');
+  const micStart = html.indexOf('data-audio-source="microphone"');
+  const systemSection = html.slice(sysStart, micStart);
+  const microphoneSection = html.slice(micStart);
+  const expectedWhite = immersive ? "color:rgba(255,255,255,1)" : "color:rgba(255,255,255,0.86)";
+  expect(systemSection).toContain(expectedWhite);
+  expect(systemSection).toContain("color:rgba(18,52,86,1)");
+  expect(microphoneSection).toContain(expectedWhite);
+  expect(microphoneSection).toContain("color:rgba(171,205,239,1)");
 });

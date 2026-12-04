@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../server/app.js";
 import { KeyPool, loadPoolMaster } from "../server/key-pool.js";
+import { classifyAlibabaError, KEY_HEALTH_MIN_RECHECK_MS, runKeyHealthCheck, runNextKeyHealthCheck, type KeyHealthProbe } from "../server/key-health.js";
 import { digest, hashPassword, openStore, secret } from "../server/store.js";
 
 async function fixture() {
@@ -168,4 +169,229 @@ test("master survives restart; missing master must not regenerate when keys exis
     new KeyPool(db, first).save({ name: "Key", apiKey: "sk-" + secret(), workspaceId: "ws-unit", capacity: 5 }, Date.now());
     unlinkSync(path); assert.throws(() => loadPoolMaster(path, db), /key_store_unavailable/);
   } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("quota-exhausted key auto-disables after confirmation, evicts active leases, and re-login gets healthy key", async () => {
+  const f = await fixture(); try {
+    const backupKey = "sk-" + secret();
+    const badId = f.add(f.firstKey, 5);
+    const goodId = f.add(backupKey, 5);
+    // Force user 0 onto the bad key by temporarily disabling the backup key.
+    f.pool.save({ id: goodId, name: "Backup", capacity: 5, enabled: false }, f.now());
+    const login0 = await f.login(0);
+    assert.equal(login0.statusCode, 200);
+    assert.equal(login0.json().credential.keyId, badId);
+    const token0 = login0.json().token;
+    f.pool.save({ id: goodId, name: "Backup", capacity: 5, enabled: true }, f.now());
+
+    const probe: KeyHealthProbe = async (cred) =>
+      cred.keyId === badId ? { status: "exhausted", code: "quota_exhausted" } : { status: "healthy" };
+    const summary = await runKeyHealthCheck(f.pool, { probe, now: f.now, confirmDelayMs: 0 });
+    assert.equal(summary.checked, 2);
+    assert.equal(summary.healthy, 1);
+    assert.equal(summary.disabled, 1);
+    assert.equal(summary.evicted, 1);
+
+    const listed = f.pool.list(f.now());
+    const bad = listed.find(k => k.id === badId)!;
+    const good = listed.find(k => k.id === goodId)!;
+    assert.equal(bad.enabled, false);
+    assert.equal(bad.healthStatus, "exhausted");
+    assert.equal(bad.healthError, "quota_exhausted");
+    assert.equal(bad.occupied, 0);
+    assert.equal(good.enabled, true);
+    assert.equal(good.healthStatus, "healthy");
+
+    // Evicted client gets invalid_session on next heartbeat, then re-login allocates the healthy backup key.
+    const hb = await f.post("heartbeat", { translating: true, audioSources: "system" }, token0);
+    assert.equal(hb.statusCode, 401);
+    assert.equal(hb.json().code, "invalid_session");
+    const relogin = await f.login(0);
+    assert.equal(relogin.statusCode, 200);
+    assert.equal(relogin.json().credential.keyId, goodId);
+
+    // Activity logs record quarantine/eviction without leaking secrets.
+    const logs = f.db.prepare("SELECT * FROM activity_log WHERE action IN ('key_auto_disabled','key_quota_evicted')").all();
+    assert.equal(logs.length, 2);
+    for (const secretValue of [f.firstKey, backupKey, f.workspaceId, token0]) {
+      assert.ok(!JSON.stringify(logs).includes(secretValue));
+    }
+  } finally { await f.close(); }
+});
+
+test("transient errors or single glitch never disable keys or evict online users; version guard protects replaced keys", async () => {
+  const f = await fixture(); try {
+    const id = f.add(f.firstKey, 5);
+    const token0 = (await f.login(0)).json().token;
+    let calls = 0;
+    // First probe looks fatal, confirmation probe recovers -> must stay enabled.
+    const flaky: KeyHealthProbe = async () => (++calls === 1 ? { status: "exhausted", code: "arrearage" } : { status: "healthy" });
+    const s1 = await runKeyHealthCheck(f.pool, { probe: flaky, now: f.now, confirmDelayMs: 0 });
+    assert.equal(s1.disabled, 0); assert.equal(s1.healthy, 1);
+    assert.equal(f.pool.list(f.now())[0].enabled, true);
+    assert.equal((await f.post("heartbeat", {}, token0)).statusCode, 200);
+
+    // Transient 429/5xx records warning only, never disables.
+    const transient: KeyHealthProbe = async () => classifyAlibabaError(429, "Throttling");
+    const s2 = await runKeyHealthCheck(f.pool, { probe: transient, now: f.now, confirmDelayMs: 0 });
+    assert.equal(s2.warnings, 1); assert.equal(s2.disabled, 0);
+    assert.equal(f.pool.list(f.now())[0].healthStatus, "warning");
+    assert.equal(f.pool.list(f.now())[0].enabled, true);
+
+    // Admin replaces key while probe is in flight -> stale quarantine must not disable new version.
+    const replaced: KeyHealthProbe = async () => {
+      if (f.pool.list(f.now())[0].version === 1) {
+        f.pool.save({ id, name: "Replaced", apiKey: "sk-" + secret(), workspaceId: f.workspaceId, capacity: 5, enabled: true }, f.now());
+      }
+      return { status: "invalid", code: "invalid_api_key" };
+    };
+    const s3 = await runKeyHealthCheck(f.pool, { probe: replaced, now: f.now, confirmDelayMs: 0 });
+    assert.equal(s3.disabled, 0);
+    assert.equal(f.pool.list(f.now())[0].enabled, true);
+    assert.equal(f.pool.list(f.now())[0].version, 2);
+  } finally { await f.close(); }
+});
+
+test("different permanent rejections do not confirm quarantine or evict a session", async () => {
+  const f = await fixture(); try {
+    f.add(f.firstKey, 5);
+    const token = (await f.login(0)).json().token;
+    let calls = 0;
+    const probe: KeyHealthProbe = async () => ++calls === 1
+      ? { status: "exhausted", code: "quota_exhausted" }
+      : { status: "invalid", code: "permission_denied" };
+    const result = await runKeyHealthCheck(f.pool, { probe, now: f.now, confirmDelayMs: 0 });
+    assert.equal(calls, 2);
+    assert.equal(result.disabled, 0);
+    assert.equal(result.evicted, 0);
+    assert.equal(result.warnings, 1);
+    assert.equal(f.pool.list(f.now())[0].enabled, true);
+    assert.equal((await f.post("heartbeat", {}, token)).statusCode, 200);
+  } finally { await f.close(); }
+});
+
+test("admin manual key health check route enforces CSRF and updates status", async () => {
+  const db = openStore(":memory:"), master = randomBytes(32), pool = new KeyPool(db, master);
+  const time = Date.now(), password = secret(), hash = await hashPassword(password), token = secret(), csrf = secret();
+  db.prepare("INSERT INTO accounts(id,username,password_hash,role,expires_at,created_at) VALUES('admin','administrator',?,'admin',NULL,?)").run(hash, time);
+  db.prepare("INSERT INTO admin_sessions VALUES(?,?,?,?,?)").run(digest(token), "admin", digest(csrf), time, time);
+  pool.save({ name: "Live", apiKey: "sk-" + secret(), workspaceId: "ws-unit", capacity: 5 }, time);
+  const app = await createApp({
+    db, keyPool: pool, origin: "https://unit.invalid", now: () => time,
+    keyHealthProbe: async () => ({ status: "healthy" }), keyHealthConfirmDelayMs: 0,
+  });
+  const headers = { origin: "https://unit.invalid", "x-teacher-cui-admin": "1", cookie: `tc_admin=${token}`, "x-csrf-token": csrf };
+  try {
+    assert.equal((await app.inject({ method: "POST", url: "/api/v1/admin/keys/check", headers: { ...headers, "x-csrf-token": "bad" } })).statusCode, 403);
+    const res = await app.inject({ method: "POST", url: "/api/v1/admin/keys/check", headers, payload: {} });
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.json().summary.healthy, 1);
+    assert.equal(res.json().keys[0].healthStatus, "healthy");
+  } finally { await app.close(); db.close(); master.fill(0); }
+});
+
+test("google provider keys allocate only to google-routed accounts and skip workspace requirement", async () => {
+  const f = await fixture(); try {
+    const alibabaId = f.add(f.firstKey, 5);
+    const googleKey = "AQ.test-google-key-" + "0".repeat(24);
+    assert.throws(() => f.pool.save({ name: "Google Over Cap", provider: "google", apiKey: googleKey, capacity: 4 }, f.now()), /invalid_key_configuration/);
+    const googleId = f.pool.save({ name: "Google API Key 03", provider: "google", apiKey: googleKey, capacity: 3 }, f.now());
+    f.db.prepare("UPDATE accounts SET provider_route='google' WHERE id='u1'").run();
+
+    const alibabaLogin = await f.login(0);
+    assert.equal(alibabaLogin.statusCode, 200);
+    assert.equal(alibabaLogin.json().credential.keyId, alibabaId);
+    assert.equal(alibabaLogin.json().credential.provider, "alibaba");
+    assert.equal(alibabaLogin.json().credential.apiKey, f.firstKey);
+
+    const googleLogin = await f.login(1);
+    assert.equal(googleLogin.statusCode, 200);
+    assert.equal(googleLogin.json().credential.keyId, googleId);
+    assert.equal(googleLogin.json().credential.provider, "google");
+    assert.equal(googleLogin.json().credential.apiKey, googleKey);
+    assert.equal(googleLogin.json().credential.workspaceId, "");
+  } finally { await f.close(); }
+});
+test("staggered background check skips idle keys, probes at most one active key per tick, and respects 30-min recheck", async () => {
+  const f = await fixture(); try {
+    const k1 = f.add(f.firstKey, 1);
+    const k2 = f.add("sk-" + secret(), 1);
+    const t0 = (await f.login(0)).json().token;
+    const t1 = (await f.login(1)).json().token;
+    const probed: string[] = [];
+    const probe: KeyHealthProbe = async (cred) => { probed.push(cred.keyId); return { status: "healthy" }; };
+
+    // Paused heartbeats do not mark keys as used -> skipped completely.
+    await f.post("heartbeat", { translating: false, audioSources: "none" }, t0);
+    await f.post("heartbeat", { translating: false, audioSources: "none" }, t1);
+    assert.equal((await runNextKeyHealthCheck(f.pool, { probe, now: f.now, confirmDelayMs: 0 })).checked, 0);
+    assert.deepEqual(probed, []);
+
+    // Both keys actively translating -> each tick probes at most ONE key (no burst).
+    await f.post("heartbeat", { translating: true, audioSources: "system" }, t0);
+    await f.post("heartbeat", { translating: true, audioSources: "system" }, t1);
+    assert.equal((await runNextKeyHealthCheck(f.pool, { probe, now: f.now, confirmDelayMs: 0 })).checked, 1);
+    assert.equal(probed.length, 1);
+    assert.equal((await runNextKeyHealthCheck(f.pool, { probe, now: f.now, confirmDelayMs: 0 })).checked, 1);
+    assert.equal(probed.length, 2);
+    assert.deepEqual(new Set(probed), new Set([k1, k2]));
+
+    // Within 30 minutes, even with new translation, neither key is re-probed.
+    f.advance(KEY_HEALTH_MIN_RECHECK_MS - 10_000);
+    await f.post("heartbeat", { translating: true, audioSources: "system" }, t0);
+    assert.equal((await runNextKeyHealthCheck(f.pool, { probe, now: f.now, confirmDelayMs: 0 })).checked, 0);
+
+    // After 30 minutes, only the key with new translation usage after last_checked_at is due.
+    f.advance(20_000);
+    assert.equal((await runNextKeyHealthCheck(f.pool, { probe, now: f.now, confirmDelayMs: 0 })).checked, 1);
+    assert.equal(probed.length, 3);
+    // Second key had no new translation since last check -> still skipped.
+    assert.equal((await runNextKeyHealthCheck(f.pool, { probe, now: f.now, confirmDelayMs: 0 })).checked, 0);
+  } finally { await f.close(); }
+});
+
+test("higher priority key fills to capacity before allocating lower priority keys", async () => {
+  const f = await fixture(); try {
+    const normalId = f.add(f.firstKey, 5);
+    const priorityKey = "sk-" + secret();
+    // Invalid priority is rejected.
+    const bad = await f.app.inject({
+      method: "POST", url: "/api/v1/admin/keys", headers: f.headers,
+      payload: { name: "Bad Priority", apiKey: priorityKey, workspaceId: f.workspaceId, capacity: 2, priority: 1000 },
+    });
+    assert.equal(bad.json().code, "invalid_key_configuration");
+
+    const added = await f.app.inject({
+      method: "POST", url: "/api/v1/admin/keys", headers: f.headers,
+      payload: { name: "Priority Key", apiKey: priorityKey, workspaceId: f.workspaceId, capacity: 2, priority: 100 },
+    });
+    assert.equal(added.statusCode, 201);
+    const priorityId = added.json().id as string;
+
+    // List orders highest priority first and returns priority value.
+    const listed = f.pool.list(f.now());
+    assert.equal(listed[0].id, priorityId);
+    assert.equal(listed[0].priority, 100);
+    assert.equal(listed[1].id, normalId);
+    assert.equal(listed[1].priority, 0);
+
+    // First two logins must both take the priority key, even while normal key has more free slots.
+    const login0 = await f.login(0);
+    const login1 = await f.login(1);
+    assert.equal(login0.statusCode, 200);
+    assert.equal(login1.statusCode, 200);
+    assert.equal(login0.json().credential.keyId, priorityId);
+    assert.equal(login1.json().credential.keyId, priorityId);
+
+    // Priority key is now full (2/2) -> third login spills over to normal key.
+    const login2 = await f.login(2);
+    assert.equal(login2.statusCode, 200);
+    assert.equal(login2.json().credential.keyId, normalId);
+
+    // Once a slot frees on the priority key, the next login prefers it again.
+    await f.post("logout", {}, login0.json().token);
+    const login3 = await f.login(3);
+    assert.equal(login3.statusCode, 200);
+    assert.equal(login3.json().credential.keyId, priorityId);
+  } finally { await f.close(); }
 });

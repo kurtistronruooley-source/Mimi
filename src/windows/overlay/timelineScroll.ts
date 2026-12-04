@@ -1,14 +1,35 @@
+type ScrollIntent =
+  | { kind: "down" | "pointer"; top: number }
+  | { kind: "scrollbar"; top: number; range: number }
+  | { kind: "released-scrollbar"; top: number; range: number; fallbackDeadline: number | null };
+
+// Older WebViews have no scrollend event to close an unfinished gesture.
+const SCROLLBAR_RELEASE_WINDOW_MS = 250;
+
+function maxScrollTop(element: HTMLElement) {
+  return Math.max(0, element.scrollHeight - element.clientHeight);
+}
+
+export function hitsVerticalScrollbar(element: HTMLElement, clientX: number, clientY?: number) {
+  if (element.scrollHeight <= element.clientHeight) return false;
+  // AppKit can overlay Mimi's 6px scrollbar without shrinking clientWidth.
+  const width = Math.max(6, element.offsetWidth - element.clientWidth);
+  const { right, top, bottom } = element.getBoundingClientRect();
+  return clientX >= right - width && clientX < right &&
+    (clientY === undefined || (clientY >= top && clientY < bottom));
+}
+
 /** Owns follow/read intent and sentence anchors; never changes subtitle text. */
 export class TimelineScroll {
   private following = true;
-  private userScrolling: { top: number; direction: "down" | "pointer" } | null = null;
+  private userScrolling: ScrollIntent | null = null;
   private modeAnchor = false;
   private reading: { id: string; offset: number } | null = null;
   private readingStart = false;
   private smoothFollowing = false;
   private pointerInterruptedGlide = false;
 
-  pointerDown(element: HTMLElement) {
+  pointerDown(element: HTMLElement, scrollbar = false) {
     this.pointerInterruptedGlide = this.smoothFollowing;
     if (this.pointerInterruptedGlide) {
       // Freeze automatic movement before attributing any scroll to a pointer.
@@ -16,25 +37,48 @@ export class TimelineScroll {
       this.smoothFollowing = false;
       this.move(element, element.scrollTop, "instant");
     }
-    this.userIntent(element);
+    this.userIntent(element, scrollbar ? "scrollbar" : "pointer");
   }
 
-  pointerUp(element: HTMLElement) {
+  pointerMove(element: HTMLElement) {
+    if (this.userScrolling?.kind !== "scrollbar") this.userIntent(element);
+  }
+
+  pointerUp(element: HTMLElement, releasedDownGutter = false) {
+    const scrollbar = this.userScrolling?.kind === "scrollbar";
+    // The latest native offset may be available before its scroll event.
+    if (scrollbar) this.scrolled(element);
     this.endUserIntent();
+    if (scrollbar && releasedDownGutter && !this.following && !this.atTail(element)) {
+      // Chromium can deliver pointerup before applying the last thumb movement.
+      // Resume only if the trailing scroll reaches the end of the same track.
+      this.userScrolling = {
+        kind: "released-scrollbar", top: element.scrollTop, range: maxScrollTop(element),
+        // A busy renderer can take longer than a clock deadline to apply its
+        // next scroll. Use the native gesture boundary wherever available.
+        fallbackDeadline: "onscrollend" in element ? null : performance.now() + SCROLLBAR_RELEASE_WINDOW_MS,
+      };
+    }
     const resume = this.pointerInterruptedGlide && this.following;
     this.pointerInterruptedGlide = false;
     if (resume) this.contentChanged(element, "smooth");
+    else if (scrollbar && this.following && !this.atTail(element)) this.contentChanged(element, "instant");
   }
 
-  userIntent(element: HTMLElement, direction: "down" | "pointer" = "pointer") {
+  userIntent(element: HTMLElement, kind: "down" | "pointer" | "scrollbar" = "pointer") {
     this.smoothFollowing = false;
     this.readingStart = false;
-    this.userScrolling = { top: element.scrollTop, direction };
+    const top = element.scrollTop;
+    this.userScrolling = kind === "scrollbar" ? { kind, top, range: maxScrollTop(element) } : { kind, top };
     this.rememberReading(element);
   }
 
   endUserIntent() {
     this.userScrolling = null;
+  }
+
+  finishScrollbarRelease() {
+    if (this.userScrolling?.kind === "released-scrollbar") this.endUserIntent();
   }
 
   /** Enter full confirmed-history reading even if the compact rows do not
@@ -62,7 +106,12 @@ export class TimelineScroll {
     return this.following;
   }
 
+  isDraggingScrollbar(): boolean {
+    return this.userScrolling?.kind === "scrollbar";
+  }
+
   followTail(element: HTMLElement) {
+    this.endUserIntent();
     this.pointerInterruptedGlide = false;
     this.smoothFollowing = false;
     this.following = true;
@@ -78,15 +127,23 @@ export class TimelineScroll {
   }
 
   scrolled(element: HTMLElement) {
-    if (this.atTail(element)) this.smoothFollowing = false;
-    const intent = this.userScrolling;
-    this.endUserIntent();
-    if (intent) {
-      const downward = element.scrollTop > intent.top ||
-        (intent.direction === "down" && element.scrollTop === intent.top);
-      if (this.atTail(element) && downward) this.following = true;
-      else if (!this.atTail(element) && element.scrollTop !== intent.top) this.following = false;
+    const atTail = this.atTail(element);
+    if (atTail) this.smoothFollowing = false;
+    const range = maxScrollTop(element);
+    const released = this.userScrolling;
+    if (released?.kind === "released-scrollbar" && (released.range !== range || element.scrollTop < released.top ||
+      (released.fallbackDeadline !== null && performance.now() > released.fallbackDeadline))) {
+      this.endUserIntent();
     }
+    const intent = this.userScrolling;
+    if (intent && (!("range" in intent) || intent.range === range)) {
+      const downward = element.scrollTop > intent.top ||
+        (intent.kind === "down" && element.scrollTop === intent.top);
+      if (atTail && downward) this.following = true;
+      else if (!atTail && element.scrollTop !== intent.top) this.following = false;
+    }
+    if (intent?.kind === "released-scrollbar" && !atTail) intent.top = element.scrollTop;
+    else this.syncScrollPosition(element);
     // Native layout/anchor corrections may emit scroll without user input.
     // Keep the actual visible anchor, but never use them to leave reading.
     if (!this.following) this.rememberReading(element);
@@ -100,9 +157,10 @@ export class TimelineScroll {
   }
 
   contentChanged(element: HTMLElement, behavior: ScrollBehavior, motionEnabled = true) {
+    this.finishScrollbarRelease();
     this.modeAnchor = false;
     if (!motionEnabled) this.pointerInterruptedGlide = false;
-    if (this.following && this.pointerInterruptedGlide) return;
+    if (this.following && (this.pointerInterruptedGlide || this.userScrolling?.kind === "scrollbar")) return;
     // Streaming revisions can arrive before a new sentence reaches the tail.
     // Keep retargeting that glide until it finishes or motion is disabled.
     const followBehavior = motionEnabled && (behavior === "smooth" || this.smoothFollowing) ? "smooth" : "instant";
@@ -112,31 +170,33 @@ export class TimelineScroll {
   }
 
   reflow(element: HTMLElement) {
+    this.finishScrollbarRelease();
     if (!this.following) {
       this.restoreReading(element);
       return;
     }
-    if (this.pointerInterruptedGlide) return;
-    // A compact bilingual lane reserves blank space as well as actual text.
-    // Start at the newest sentence after a mode change so its original is
-    // visible; bottom-pinning can hide that original behind the reserved space.
+    if (this.pointerInterruptedGlide || this.userScrolling?.kind === "scrollbar") return;
+    // Keep the newest sentence's original in view after a display-mode change.
+    // New content resumes ordinary tail following.
     const latest = element.lastElementChild as HTMLElement | null;
     const top = this.modeAnchor && latest ? this.top(element, latest) : element.scrollHeight;
-    // New rows settle from their provisional compact budgets to measured
-    // heights. Retarget the glide instead of snapping it to the final tail.
+    // Wrapping and lane-budget changes can resize rows during a glide.
+    // Retarget it instead of snapping to the final tail.
     if (this.atTail(element)) this.smoothFollowing = false;
     this.move(element, top, this.smoothFollowing ? "smooth" : "instant");
   }
 
   private rememberReading(element: HTMLElement) {
     const top = element.getBoundingClientRect().top;
-    const first = Array.from(element.children).find(child => child.getBoundingClientRect().bottom > top);
-    const id = (first as HTMLElement | undefined)?.dataset.utteranceId;
+    const first = Array.from(element.children).find(
+      child => (child as HTMLElement).dataset?.utteranceId !== undefined && child.getBoundingClientRect().bottom > top,
+    );
+    const id = (first as HTMLElement | undefined)?.dataset?.utteranceId;
     this.reading = first && id ? { id, offset: first.getBoundingClientRect().top - top } : null;
   }
 
   private restoreReading(element: HTMLElement) {
-    this.endUserIntent();
+    this.syncScrollPosition(element);
     if (this.readingStart) {
       this.move(element, 0, "instant");
       this.rememberReading(element);
@@ -162,11 +222,22 @@ export class TimelineScroll {
   }
 
   private move(element: HTMLElement, top: number, behavior: ScrollBehavior) {
-    this.endUserIntent();
-    element.scrollTo({ top: Math.max(0, Math.min(top, element.scrollHeight - element.clientHeight)), behavior });
+    element.scrollTo({ top: Math.max(0, Math.min(top, maxScrollTop(element))), behavior });
+    this.syncScrollPosition(element);
+  }
+
+  private syncScrollPosition(element: HTMLElement) {
+    // Native thumb drags can send many scroll events without a pointermove.
+    // Retain only that gesture, rebasing it after our own moves and reflows.
+    if (this.userScrolling?.kind === "scrollbar") {
+      this.userScrolling.top = element.scrollTop;
+      this.userScrolling.range = maxScrollTop(element);
+    } else {
+      this.endUserIntent();
+    }
   }
 
   private atTail(element: HTMLElement): boolean {
-    return element.scrollHeight - element.clientHeight - element.scrollTop <= 2;
+    return maxScrollTop(element) - element.scrollTop <= 2;
   }
 }

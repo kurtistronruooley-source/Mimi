@@ -39,7 +39,7 @@ test("legacy accounts migrate additively and names survive reopening", () => {
     db.prepare("UPDATE accounts SET owner_name=? WHERE id='legacy'").run("崔老师学员");
     db.close(); db = openStore(path);
     assert.equal(getAccount(db, "legacy01")!.owner_name, "崔老师学员");
-    assert.equal(db.pragma("user_version", { simple: true }), 5);
+    assert.equal(db.pragma("user_version", { simple: true }), 8);
   } finally { if (db?.open) db.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
@@ -85,7 +85,7 @@ test("generated and custom eight-character passwords work, are hashed and not li
     const events = await f.app.inject({ url: `/api/v1/admin/accounts/${created.json().id}/events`, headers: f.headers });
     assert.ok(!list.body.includes(value) && !events.body.includes(value));
     const custom = (value: string) => f.app.inject({ method: "POST", url: "/api/v1/admin/accounts", headers: f.headers, payload: { username: "custom01", password: value, expiresAt: payload.expiresAt } });
-    assert.equal((await custom("Test!12")).statusCode, 400);
+    assert.equal((await custom("Test!1")).statusCode, 400);
     const result = await custom("Test!123"); assert.equal(result.statusCode, 201); assert.equal(result.json().password, undefined);
     assert.equal((await f.app.inject({ method: "POST", url: "/api/v1/login", payload: { username: "custom01", password: "Test!123", version: "1.1.1" } })).statusCode, 200);
     assert.equal((await f.app.inject({ method: "POST", url: "/api/v1/admin/accounts", headers: f.headers, payload: { ...payload, username: "conflict01", password: "Test!123" } })).statusCode, 400);
@@ -113,10 +113,11 @@ test("reset always generates a new password, revokes tokens and pending takeover
   } finally { await f.close(); }
 });
 
-test("administrator remains 9–128; student custom passwords accept 8–128 characters", () => {
+test("administrator remains 9–128; student custom passwords accept 7–128 characters", () => {
   for (const value of [undefined, null, 123456789, "", "a".repeat(8), "a".repeat(129)]) assert.equal(adminPasswordValid(value), false);
   for (const size of [9, 12, 128]) assert.equal(adminPasswordValid("a".repeat(size)), true);
-  assert.equal(passwordValid("a".repeat(7)), false);
+  assert.equal(passwordValid("a".repeat(6)), false);
+  assert.equal(passwordValid("a".repeat(7)), true);
   assert.equal(passwordValid("a".repeat(8)), true);
   assert.equal(passwordValid("a".repeat(128)), true);
   assert.equal(passwordValid("a".repeat(129)), false);
@@ -256,11 +257,108 @@ test("release upload, same-version replacement, hash and mandatory authorization
     await policy("1.2.0"); const blocked = await heartbeat(f, token); assert.equal(blocked.statusCode, 426); assert.equal(blocked.json().update.required, true);
     assert.equal((await clientLogin(f)).statusCode, 426);
     const downloaded = await f.app.inject({ url: "/api/v1/releases/1.2.0/installer" }); assert.deepEqual(downloaded.rawPayload, bytes);
+    assert.equal(downloaded.headers["content-length"], String(bytes.length));
+    assert.equal(downloaded.headers["accept-ranges"], "bytes");
+    assert.equal(downloaded.headers["pragma"], undefined);
+    assert.match(String(downloaded.headers["cache-control"]), /public/);
+    assert.equal(downloaded.headers["etag"], `"${uploaded.json().sha256}"`);
+    const notModified = await f.app.inject({ url: "/api/v1/releases/1.2.0/installer", headers: { "if-none-match": `"${uploaded.json().sha256}"` } });
+    assert.equal(notModified.statusCode, 304);
+    const partial = await f.app.inject({ url: "/api/v1/releases/1.2.0/installer", headers: { range: "bytes=0-1" } });
+    assert.equal(partial.statusCode, 206);
+    assert.equal(partial.headers["content-range"], `bytes 0-1/${bytes.length}`);
+    assert.equal(partial.headers["content-length"], "2");
+    assert.deepEqual(partial.rawPayload, Buffer.from("MZ"));
     assert.equal((await policy("1.3.0")).statusCode, 400);
     const replacement = Buffer.alloc(3072); replacement.write("MZ");
     const replaced = await f.app.inject({ method: "POST", url: "/api/v1/admin/releases/1.2.0", headers: { ...f.headers, "content-type": "application/octet-stream" }, payload: replacement });
     assert.equal(replaced.statusCode, 200); assert.equal(replaced.json().replaced, true);
     const replacedDownload = await f.app.inject({ url: "/api/v1/releases/1.2.0/installer" }); assert.deepEqual(replacedDownload.rawPayload, replacement);
     assert.equal((await f.app.inject({ url: "/api/v1/releases/../../authorization.sqlite/installer" })).statusCode, 404);
+  } finally { await f.close(); }
+});
+
+test("per-account forceUpdate requires latest version only for the targeted student", async () => {
+  const f = await fixture(); try {
+    const other = await f.app.inject({ method: "POST", url: "/api/v1/admin/accounts", headers: f.headers, payload: { username: "student02", password, expiresAt: f.now() + 86400_000 } });
+    assert.equal(other.statusCode, 201);
+    const bytes = Buffer.alloc(2048); bytes.write("MZ");
+    assert.equal((await f.app.inject({ method: "POST", url: "/api/v1/admin/releases/1.1.9", headers: { ...f.headers, "content-type": "application/octet-stream" }, payload: bytes })).statusCode, 200);
+    assert.equal((await f.app.inject({ method: "POST", url: "/api/v1/admin/release-policy", headers: f.headers, payload: { latest: "1.1.9", minimum: "1.1.0" } })).statusCode, 200);
+
+    const token1 = (await clientLogin(f, "1.1.0")).json().token;
+    const token2 = (await f.app.inject({ method: "POST", url: "/api/v1/login", payload: { username: "student02", password, version: "1.1.0" } })).json().token;
+    assert.equal((await heartbeat(f, token1)).json().update.required, false);
+    assert.equal((await heartbeat(f, token2)).json().update.required, false);
+
+    // Enable forceUpdate for student01 only.
+    const enable = await f.app.inject({ method: "POST", url: `/api/v1/admin/accounts/${f.id}`, headers: f.headers, payload: { action: "forceUpdate", forceLatestVersion: true } });
+    assert.equal(enable.statusCode, 200);
+    const blockedBeat = await heartbeat(f, token1);
+    assert.equal(blockedBeat.statusCode, 426);
+    assert.equal(blockedBeat.json().code, "update_required");
+    assert.equal(blockedBeat.json().update.version, "1.1.9");
+    assert.equal(blockedBeat.json().update.required, true);
+    assert.equal((await clientLogin(f, "1.1.0")).statusCode, 426);
+    // Unaffected student02 keeps working normally on 1.1.0.
+    const unaffectedBeat = await heartbeat(f, token2);
+    assert.equal(unaffectedBeat.statusCode, 200);
+    assert.equal(unaffectedBeat.json().update.required, false);
+    // student01 on latest 1.1.9 logs in cleanly (takeover required since old session exists).
+    const latestLogin = await clientLogin(f, "1.1.9");
+    assert.equal(latestLogin.statusCode, 409);
+    const taken = await f.app.inject({ method: "POST", url: "/api/v1/takeover", payload: { challenge: latestLogin.json().challenge } });
+    assert.equal(taken.statusCode, 200);
+    assert.equal(taken.json().update, null);
+
+    // Disabling forceUpdate restores global minimum policy for student01.
+    assert.equal((await f.app.inject({ method: "POST", url: `/api/v1/admin/accounts/${f.id}`, headers: f.headers, payload: { action: "forceUpdate", forceLatestVersion: false } })).statusCode, 200);
+    assert.equal((await clientLogin(f, "1.1.0")).statusCode, 409);
+  } finally { await f.close(); }
+});
+
+test("legacy 1.2.x-1.3.8 clients avoid 426 deadlock while still delivering mandatory updates", async () => {
+  const f = await fixture(); try {
+    const bytes = Buffer.alloc(2048); bytes.write("MZ");
+    assert.equal((await f.app.inject({ method: "POST", url: "/api/v1/admin/releases/1.3.8", headers: { ...f.headers, "content-type": "application/octet-stream" }, payload: bytes })).statusCode, 200);
+    assert.equal((await f.app.inject({ method: "POST", url: "/api/v1/admin/release-policy", headers: f.headers, payload: { latest: "1.3.8", minimum: "1.3.8" } })).statusCode, 200);
+    // Global minimum=1.3.8: /api/v1/client-policy returns required=true cleanly,
+    // while /api/v1/login avoids HTTP 426 on 1.3.6 so it never triggers the client deadlock.
+    const policy = await f.app.inject({ method: "POST", url: "/api/v1/client-policy", payload: { version: "1.3.6" } });
+    assert.equal(policy.statusCode, 200);
+    assert.equal(policy.json().update.required, true);
+    const login = await clientLogin(f, "1.3.6");
+    assert.equal(login.statusCode, 403);
+    assert.equal(login.json().code, "version_upgrade_pending");
+  } finally { await f.close(); }
+});
+
+test("student accounts can be deleted with full session/usage/billing cleanup while protecting admins", async () => {
+  const f = await fixture(); try {
+    const login = await clientLogin(f);
+    assert.equal(login.statusCode, 200);
+    const token = login.json().token as string;
+    assert.equal((await heartbeat(f, token)).statusCode, 200);
+    // Add billing settings row so FK cleanup is exercised.
+    f.db.prepare("INSERT OR REPLACE INTO billing_settings(user_id,mode,next_rate,revision,limit_minutes,cap_stopped) VALUES(?,'daily',0,1,0,0)").run(f.id);
+    // Reject missing/invalid CSRF.
+    assert.equal((await f.app.inject({ method: "POST", url: `/api/v1/admin/accounts/${f.id}`, headers: { ...f.headers, "x-csrf-token": "bad" }, payload: { action: "delete" } })).statusCode, 403);
+    // Refuse deleting administrator accounts.
+    const adminRow = getAccount(f.db, "administrator")!;
+    assert.equal((await f.app.inject({ method: "POST", url: `/api/v1/admin/accounts/${adminRow.id}`, headers: f.headers, payload: { action: "delete" } })).statusCode, 404);
+    // Delete student account cleanly.
+    const deleted = await f.app.inject({ method: "POST", url: `/api/v1/admin/accounts/${f.id}`, headers: f.headers, payload: { action: "delete" } });
+    assert.equal(deleted.statusCode, 200);
+    assert.equal(getAccount(f.db, "student01"), undefined);
+    // Active client session is revoked and cannot heartbeat or log in again.
+    const nextBeat = await heartbeat(f, token);
+    assert.equal(nextBeat.statusCode, 401);
+    assert.equal(nextBeat.json().code, "account_disabled");
+    assert.equal((await clientLogin(f)).statusCode, 401);
+    // Deleting again returns 404.
+    assert.equal((await f.app.inject({ method: "POST", url: `/api/v1/admin/accounts/${f.id}`, headers: f.headers, payload: { action: "delete" } })).statusCode, 404);
+    // Activity log retains permanent admin_account_delete record with target username.
+    const logRow = f.db.prepare("SELECT action, target_name, category, status FROM activity_log WHERE action='admin_account_delete' AND status=200 ORDER BY seq DESC LIMIT 1").get() as { action: string; target_name: string; category: string; status: number } | undefined;
+    assert.deepEqual(logRow, { action: "admin_account_delete", target_name: "student01", category: "admin", status: 200 });
   } finally { await f.close(); }
 });

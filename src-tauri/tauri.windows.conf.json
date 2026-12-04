@@ -4,6 +4,7 @@
     "beforeBuildCommand": "npm run build"
   },
   "bundle": {
+    "createUpdaterArtifacts": false,
     "windows": {
       "nsis": {
         "installerIcon": "icons/icon.ico",

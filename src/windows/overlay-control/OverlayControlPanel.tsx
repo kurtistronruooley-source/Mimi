@@ -48,6 +48,7 @@ type PendingAction =
   | "dividers"
   | "timestamps"
   | "immersive"
+  | "immersiveBold"
   | "lock"
   | "settings";
 
@@ -75,6 +76,7 @@ interface OverlayControlPanelProps {
   onSetSubtitleTimestamps: (enabled: boolean) => Promise<void>;
   onSetSubtitleDisplayMode: (mode: SubtitleDisplayMode) => Promise<void>;
   onSetImmersiveMode: (enabled: boolean) => Promise<void>;
+  onSetImmersiveTextBold?: (enabled: boolean) => Promise<void>;
   onSetOverlayLocked: (locked: boolean) => Promise<void>;
   onShowSettings: (target?: SettingsNavigationTarget) => Promise<void>;
 }
@@ -103,6 +105,7 @@ export function OverlayControlPanel({
   onSetSubtitleTimestamps,
   onSetSubtitleDisplayMode,
   onSetImmersiveMode,
+  onSetImmersiveTextBold,
   onSetOverlayLocked,
   onShowSettings,
 }: OverlayControlPanelProps) {
@@ -118,6 +121,7 @@ export function OverlayControlPanel({
   const intermediateHelpId = useId();
   const dividersHelpId = useId();
   const timestampsHelpId = useId();
+  const immersiveBoldHelpId = useId();
   const actionInFlight = useRef(false);
   const mounted = useRef(false);
   const [pendingAction, setPendingAction] = useState<PendingAction | null>(null);
@@ -327,7 +331,7 @@ export function OverlayControlPanel({
           />
         </div>
 
-        <MicrophoneLanguageControl settings={settings} disabled={!canChangeSessionSettings} />
+        <MicrophoneLanguageControl settings={settings} disabled={!canChangeSessionSettings} compact />
 
         {activeServiceProfile(settings)?.provider === "appleSpeech" && <div className="speech-resources-actions">
           <button type="button" className="speech-resources-link" disabled={pendingAction !== null}
@@ -408,7 +412,7 @@ export function OverlayControlPanel({
           </button>
         </div>
 
-        <SourceLayoutControl disabled={pendingAction !== null} />
+        <SourceLayoutControl disabled={pendingAction !== null} compact />
         <button
           ref={immersiveRef}
           type="button"
@@ -433,6 +437,25 @@ export function OverlayControlPanel({
             <span />
           </span>
         </button>
+
+        {onSetImmersiveTextBold && <div className="overlay-control-setting-row">
+          <span className="overlay-control-setting__icon" aria-hidden="true"><Icon name="captions-bubble" /></span>
+          <span className="overlay-control-setting__copy">
+            <strong>沉浸文字加粗</strong>
+            <SettingsHelp id={immersiveBoldHelpId} text="控制沉浸模式字幕是否加粗，关闭后使用常规字重。" label={I18N.settings.helpLabel} />
+          </span>
+          <button type="button" role="switch"
+            aria-checked={settings.immersiveTextBold !== false}
+            aria-label="沉浸文字加粗"
+            aria-describedby={immersiveBoldHelpId}
+            className={`overlay-control-setting overlay-control-setting--toggle${settings.immersiveTextBold !== false ? " is-on" : ""}`}
+            disabled={pendingAction !== null}
+            onClick={() => performAction("immersiveBold", () => onSetImmersiveTextBold(settings.immersiveTextBold === false), false,
+              I18N.settings.settingSaveFailed("沉浸文字加粗"))}
+          >
+            <span className="overlay-control-switch" aria-hidden="true"><span /></span>
+          </button>
+        </div>}
 
         <button
           ref={lockRef}

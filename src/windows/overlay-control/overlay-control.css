@@ -78,6 +78,8 @@
 
 .immersive-action-strip {
   display: flex;
+  flex: 0 0 auto;
+  width: max-content;
   align-items: center;
   gap: 4px;
   height: 30px;
@@ -117,21 +119,33 @@
 }
 
 .overlay-control-embedded[data-mode="panel"] {
-  width: 280px;
+  width: 332px;
 }
 
 .overlay-control-embedded > .overlay-control-panel {
-  max-height: min(520px, calc(100vh - 24px));
+  max-height: min(580px, calc(100vh - 24px));
 }
 
 .overlay-control-embedded .overlay-control-island {
   max-width: 100%;
 }
 
+.overlay-control-island-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: max-content;
+  height: 30px;
+}
+
 .overlay-control-island-measure {
   position: absolute;
   top: 0;
   left: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: max-content;
   visibility: hidden;
   pointer-events: none;
 }
@@ -539,24 +553,38 @@
 .overlay-control-picker {
   display: grid;
   min-width: 0;
-  grid-template-columns: minmax(0, 1fr) minmax(112px, 136px);
+  grid-template-columns: minmax(0, 1fr) minmax(136px, 156px);
   align-items: center;
   gap: 8px;
   padding: 4px 8px;
   color: var(--control-text);
 }
 .overlay-control-picker > span:first-child {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   min-width: 0;
   font-size: 12px;
   color: var(--control-text-faint);
+  white-space: nowrap;
 }
 .overlay-control-picker--profile {
-  grid-template-columns: minmax(0, 1fr) minmax(112px, 128px);
+  grid-template-columns: minmax(0, 1fr) minmax(136px, 156px);
 }
 .overlay-control-picker__profile-label {
   display: flex;
   align-items: center;
   gap: 4px;
+}
+.overlay-control-picker .settings-help-control__button {
+  width: 20px;
+  height: 24px;
+  font-size: 12px;
+  color: var(--control-text-faint);
+}
+.overlay-control-picker .settings-help-control__button:hover,
+.overlay-control-picker .settings-help-control__button:focus-visible {
+  color: var(--control-text);
 }
 .overlay-control-picker .mimi-select__trigger {
   height: 28px;

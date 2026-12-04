@@ -8,7 +8,7 @@ const SERVICE_ROW_HEIGHT: f64 = 20.0;
 /// Active band 61 + service row 20 + inset 12 + inner padding 10 + border 2.
 pub const MAXIMUM_CHROME_HEIGHT: f64 = 85.0 + SERVICE_ROW_HEIGHT;
 pub const FONT_SIZE_RANGE: std::ops::RangeInclusive<f64> = 14.0..=48.0;
-pub const DEFAULT_FONT_SIZE: f64 = 16.0;
+pub const DEFAULT_FONT_SIZE: f64 = 20.0;
 const LINE_HEIGHT: f64 = 1.32;
 const SOURCE_SCALE: f64 = 0.9;
 /// One source/timestamp metadata line (18px) plus the gap to its subtitle (4px).

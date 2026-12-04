@@ -46,7 +46,7 @@ it("keeps the collapsed capsule measured across hidden/panel modes without expos
   });
   let width = 130.2;
   const bounds = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect")
-    .mockImplementation(function (this: HTMLElement) { return { width: this.hasAttribute("data-classroom-button") ? 96 : width } as DOMRect; });
+    .mockImplementation(function (this: HTMLElement) { return { width } as DOMRect; });
   const titleWidth = vi.spyOn(Element.prototype, "scrollWidth", "get")
     .mockImplementation(function (this: Element) { return this.getAttribute("data-testid") === "overlay-product-title" ? 269 : 0; });
   const host = document.createElement("div");
@@ -59,7 +59,7 @@ it("keeps the collapsed capsule measured across hidden/panel modes without expos
     const indicator = capsule.querySelector<HTMLElement>(".sound-light")!;
     const originalTrack = indicator.querySelector(".sound-light__wave");
     expect(indicator.dataset.clock).toBe("paused");
-    expect(native.reportWidth).toHaveBeenCalledExactlyOnceWith(512);
+    expect(native.reportWidth).toHaveBeenCalledExactlyOnceWith(408);
     expect(capsule.parentElement?.className).toBe("overlay-control-brand-row");
     expect(measurement.getAttribute("aria-hidden")).toBe("true");
     expect(host.querySelector('[data-testid="panel"]')).toBeNull();
@@ -70,7 +70,7 @@ it("keeps the collapsed capsule measured across hidden/panel modes without expos
     expect(indicator.dataset.clock).toBe("paused");
     width = 156.1;
     callbacks[0]();
-    expect(native.reportWidth).toHaveBeenLastCalledWith(538);
+    expect(native.reportWidth).toHaveBeenLastCalledWith(434);
 
     await act(async () => native.onMode?.("island"));
     expect(host.querySelector("button")).toBe(capsule);

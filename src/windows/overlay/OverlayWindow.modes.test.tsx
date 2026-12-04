@@ -517,8 +517,10 @@ it.each([false, true])("switches source layout without clearing or replacing eit
 it.each([false, true])("retains two labeled waiting partitions during silence (immersive=%s)", async immersive => {
   await mount(empty, "translation", { audioInput: "both", subtitleBlendsWithBackground: immersive });
   expect(host.querySelectorAll('section[data-audio-source]')).toHaveLength(2);
-  expect(host.textContent).toContain("等待系统声音");
-  expect(host.textContent).toContain("等待麦克风人声");
+  expect(host.textContent).toContain("对方声音（系统声音）");
+  expect(host.textContent).toContain("我的声音（麦克风）");
+  expect(host.textContent).toContain("等待对方声音");
+  expect(host.textContent).toContain("等待我的声音");
 });
 
 it.each([
@@ -534,8 +536,8 @@ it.each([
     audioInput: withTrack ? "system" : audioSource,
     subtitleColor: "#123456", microphoneSubtitleColor: "#abcdef", showSubtitleTimestamps: false,
   });
-  expect(host.querySelectorAll(".subtitle-audio-source")).toHaveLength(audioSource === "microphone" ? 2 : 0);
-  expect(host.querySelectorAll(".subtitle-metadata")).toHaveLength(audioSource === "microphone" && !withTrack ? 2 : 0);
+  expect(host.querySelectorAll(".subtitle-audio-source")).toHaveLength(0);
+  expect(host.querySelectorAll(".subtitle-metadata")).toHaveLength(0);
   const expected = audioSource === "microphone" ? "rgb(171, 205, 239)" : "rgb(18, 52, 86)";
   for (const text of [confirmed.translation, "单路实时译文。"]) {
     expect(host.querySelector<HTMLElement>(`[data-utterance-id] [aria-label="${text}"] > span`)?.style.color).toBe(expected);
@@ -548,8 +550,9 @@ it.each([
 it.each(modes)("keeps both source tails and labels independent in %s mode, including identical provider ids", async displayMode => {
   const dual = dualSnapshot();
   await mount(dual, displayMode, { audioInput: "both" });
-  expect([...host.querySelectorAll(".subtitle-audio-source")].map(label => label.getAttribute("aria-label")))
-    .toEqual([I18N.settings.audioInputSystem, I18N.settings.audioInputMicrophone]);
+  expect([...host.querySelectorAll("section[data-audio-source]")].map(section => section.getAttribute("data-audio-source")))
+    .toEqual(["system", "microphone"]);
+  expect(host.querySelectorAll(".subtitle-audio-source")).toHaveLength(0);
   const ids = [...host.querySelectorAll("[data-utterance-id]")].map(row => row.getAttribute("data-utterance-id"));
   expect(new Set(ids).size).toBe(2);
   const expected = displayMode === "original" ? ["Synthetic system phrase.", "Synthetic microphone phrase."]
@@ -576,8 +579,8 @@ it("preserves source identity for simultaneous finals and a lagging other-source
   const rows = [...host.querySelectorAll('[data-utterance-id]')];
   expect(rows).toHaveLength(4);
   expect(new Set(rows.map(row => row.getAttribute("data-utterance-id"))).size).toBe(4);
-  expect(rows[0].querySelector(".subtitle-audio-source")?.getAttribute("aria-label")).toBe(I18N.settings.audioInputSystem);
-  expect(rows[2].querySelector(".subtitle-audio-source")?.getAttribute("aria-label")).toBe(I18N.settings.audioInputMicrophone);
+  expect(rows[0].closest("section[data-audio-source]")?.getAttribute("data-audio-source")).toBe("system");
+  expect(rows[2].closest("section[data-audio-source]")?.getAttribute("data-audio-source")).toBe("microphone");
   await publish({ ...empty, history: sameTime, tracks: dual.tracks!.map(track => ({ ...track,
     source: { text: "", isFinal: false }, previewPair: null, isTranslationPending: false })) }, { status: { kind: "connecting" } });
   expect(host.querySelectorAll('[data-utterance-id]')).toHaveLength(2);
@@ -603,8 +606,8 @@ it.each(["system", "microphone"] as const)("keeps history identity but only the 
   expect(rows).toHaveLength(3);
   const systemRows = [...host.querySelectorAll('[data-audio-source="system"] [data-utterance-id]')];
   const microphoneRows = [...host.querySelectorAll('[data-audio-source="microphone"] [data-utterance-id]')];
-  expect(systemRows[0].querySelector(".subtitle-audio-source")?.getAttribute("aria-label")).toBe(enabled === "system" ? undefined : I18N.settings.audioInputSystem);
-  expect(microphoneRows[0].querySelector(".subtitle-audio-source")?.getAttribute("aria-label")).toBe(I18N.settings.audioInputMicrophone);
+  expect(systemRows).toHaveLength(enabled === "system" ? 2 : 1);
+  expect(microphoneRows).toHaveLength(enabled === "microphone" ? 2 : 1);
   const enabledRows = enabled === "system" ? systemRows : microphoneRows;
   expect(enabledRows[1].getAttribute("data-utterance-id")).toMatch(new RegExp(`^${enabled}:`));
   expect(visibleLanes()).not.toContain(enabled === "system" ? "麦克风合成译文。" : "系统声音合成译文。");
@@ -625,17 +628,18 @@ it.each([false, true])("applies the time switch immediately across input modes w
   expect(host.querySelectorAll('.subtitle-timestamp')).toHaveLength(2);
   for (const audioInput of ["system", "both", "system", "microphone", "system"] as const) {
     await act(() => useStore.setState(state => ({ settings: { ...state.settings, audioInput } })));
-    const microphoneEnabled = audioInput !== "system";
     expect([...host.querySelectorAll('[data-utterance-id]')]).toEqual(rows);
     expect(visibleLanes()).toEqual(lanes);
     expect(useStore.getState().session.subtitles.history).toBe(retained);
     expect(useStore.getState().settings.showSubtitleTimestamps).toBe(true);
     expect(host.querySelectorAll('.subtitle-timestamp')).toHaveLength(2);
     expect(host.querySelectorAll('.subtitle-metadata')).toHaveLength(2);
-    expect(rows[0].querySelector('.subtitle-audio-source') !== null).toBe(microphoneEnabled);
-    expect(rows[1].querySelector('.subtitle-audio-source')?.getAttribute('aria-label')).toBe(I18N.settings.audioInputMicrophone);
+    expect(host.querySelectorAll('.subtitle-audio-source')).toHaveLength(0);
     const originalLane = rows[0].querySelector<HTMLElement>(`[aria-label="${confirmed.source}"] > span`)!;
-    expect(originalLane.style.color).toBe(microphoneEnabled ? "rgba(18, 52, 86, 0.86)" : "rgba(255, 255, 255, 0.86)");
+    // Partitioned lanes keep reference originals white across all input modes
+    // so original and translation never collapse to the same color.
+    const expected = immersive ? "rgb(255, 255, 255)" : "rgba(255, 255, 255, 0.86)";
+    expect(originalLane.style.color).toBe(expected);
   }
   await act(() => useStore.setState(state => ({ settings: { ...state.settings, showSubtitleTimestamps: false } })));
   expect(host.querySelectorAll('.subtitle-timestamp')).toHaveLength(0);
@@ -643,7 +647,7 @@ it.each([false, true])("applies the time switch immediately across input modes w
   expect([...host.querySelectorAll('[data-utterance-id]')]).toEqual(rows);
   expect(visibleLanes()).toEqual(lanes);
   await act(() => useStore.setState(state => ({ settings: { ...state.settings, audioInput: "both" } })));
-  expect(host.querySelectorAll('.subtitle-audio-source')).toHaveLength(2);
+  expect(host.querySelectorAll('.subtitle-audio-source')).toHaveLength(0);
 });
 
 it("applies background opacity to expanded and collapsed cards and restores it after immersive mode", async () => {

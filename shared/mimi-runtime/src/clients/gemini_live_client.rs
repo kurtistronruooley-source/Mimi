@@ -3,7 +3,7 @@
 use crate::clients::provider_events::ProviderEventSender;
 use crate::core::models::TargetLanguage;
 use crate::core::protocols::gemini_live::{
-    GeminiLiveEndpoint, GeminiLiveRequestEncoder, GeminiLiveServerEvent,
+    GeminiLiveEndpoint, GeminiLiveProtocolError, GeminiLiveRequestEncoder, GeminiLiveServerEvent,
 };
 use crate::core::protocols::live_translate::LiveTranslateServerEvent;
 use futures_util::{SinkExt, StreamExt};
@@ -21,17 +21,34 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 const GENERIC_PROVIDER_ERROR: &str = "Gemini Live Translation rejected the session.";
 const GENERIC_PROTOCOL_ERROR: &str = "Gemini Live Translation returned an invalid response.";
 const GENERIC_TRANSPORT_ERROR: &str = "The Gemini Live Translation connection failed.";
-const SEND_TIMEOUT: Duration = Duration::from_secs(5);
-const ROTATION_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
-const ROTATION_DRAIN_TIMEOUT: Duration = Duration::from_millis(1_500);
+const SEND_TIMEOUT: Duration = Duration::from_secs(8);
+const ROTATION_SETUP_TIMEOUT: Duration = Duration::from_secs(16);
+const ROTATION_DRAIN_TIMEOUT: Duration = Duration::from_millis(2_500);
 // Native callback sizes vary; stage by PCM duration, not number of callbacks.
-const ROTATION_PENDING_PCM_BYTES: usize = 2 * 16_000 * 2;
+const ROTATION_PENDING_PCM_BYTES: usize = 4 * 16_000 * 2;
 // Gemini can legally deliver transcript chunks after `turnComplete` and does
 // not provide a separate transcript-terminal event. Treat every normal turn
 // boundary (and the final close boundary) as provisional until transcripts
-// have stayed quiet long enough to absorb ordinary network jitter.
+// have stayed quiet long enough to absorb ordinary network and proxy jitter.
 const TAIL_QUIET_PERIOD: Duration =
     Duration::from_millis(mimi_core::openai_transcript_committer::GEMINI_TURN_TAIL_QUIET_MS);
+const NORMAL_TURN_TAIL_QUIET_PERIOD: Duration = TAIL_QUIET_PERIOD;
+// Never let continuous speech after `turnComplete` postpone normal turn commit
+// indefinitely and lock out the 2-second quiet checkpoint.
+const NORMAL_TURN_TAIL_MAX_WAIT: Duration = Duration::from_millis(2_500);
+// Under long unbroken speech, Gemini Live can keep streaming inputTranscription
+// while its output translation stalls silently on an otherwise-healthy socket.
+// Rotate the session automatically once substantial new source text goes
+// unanswered long enough to rule out ordinary translation latency.
+const TRANSLATION_STALL_TIMEOUT_MS: u64 = 10_000;
+const TRANSLATION_STALL_MIN_SOURCE_CHARS: usize = 30;
+// A Gemini Live socket can also go completely deaf (zero source and zero
+// translation events while Ping/Pong still succeeds) even as substantial
+// audible speech PCM is being delivered. Rotate automatically when sustained
+// speech receives zero transcript output for 25 seconds.
+const FULL_SILENCE_STALL_TIMEOUT: Duration = Duration::from_secs(25);
+const FULL_SILENCE_STALL_MIN_AUDIBLE_FRAMES: usize = 50;
+const SPEECH_PEAK_THRESHOLD: i16 = 1_200;
 #[cfg(test)]
 const MAXIMUM_TRANSCRIPT_BYTES: usize = 128 * 1_024;
 
@@ -90,6 +107,9 @@ struct GeminiTranscriptPairCommitter {
     clock: std::time::Instant,
     discard_current_turn: bool,
     turn_complete_received: bool,
+    source_unanswered_since_ms: Option<u64>,
+    source_chars_since_translation: usize,
+    last_source_draft_chars: usize,
 }
 
 impl Default for GeminiTranscriptPairCommitter {
@@ -102,6 +122,9 @@ impl Default for GeminiTranscriptPairCommitter {
             clock: std::time::Instant::now(),
             discard_current_turn: false,
             turn_complete_received: false,
+            source_unanswered_since_ms: None,
+            source_chars_since_translation: 0,
+            last_source_draft_chars: 0,
         }
     }
 }
@@ -112,6 +135,14 @@ impl GeminiTranscriptPairCommitter {
     }
     fn settle(&mut self) -> Vec<LiveTranslateServerEvent> {
         let events = self.stream.settle(self.elapsed_ms());
+        if events
+            .iter()
+            .any(|event| matches!(event, LiveTranslateServerEvent::SubtitleFinalPair { .. }))
+        {
+            self.last_source_draft_chars = 0;
+            self.source_unanswered_since_ms = None;
+            self.source_chars_since_translation = 0;
+        }
         self.adapt(events)
     }
     fn append_source(
@@ -122,9 +153,20 @@ impl GeminiTranscriptPairCommitter {
         if language_code.is_some() {
             self.source_language = language_code;
         }
-        let events = self
-            .stream
-            .append_source_delta(text, Some(self.elapsed_ms()));
+        let now_ms = self.elapsed_ms();
+        let events = self.stream.append_source_delta(text, Some(now_ms));
+        for event in &events {
+            if let LiveTranslateServerEvent::SourceDraft { text: draft, .. } = event {
+                let draft_chars = draft.chars().filter(|c| !c.is_whitespace()).count();
+                if draft_chars > self.last_source_draft_chars {
+                    self.source_chars_since_translation = self
+                        .source_chars_since_translation
+                        .saturating_add(draft_chars - self.last_source_draft_chars);
+                    self.source_unanswered_since_ms.get_or_insert(now_ms);
+                }
+                self.last_source_draft_chars = draft_chars;
+            }
+        }
         self.adapt(events)
     }
 
@@ -132,7 +174,19 @@ impl GeminiTranscriptPairCommitter {
         let events = self
             .stream
             .append_translation_delta(text, Some(self.elapsed_ms()));
+        if !events.is_empty() {
+            self.source_unanswered_since_ms = None;
+            self.source_chars_since_translation = 0;
+        }
         self.adapt(events)
+    }
+
+    fn is_translation_stalled(&self) -> bool {
+        let Some(since_ms) = self.source_unanswered_since_ms else {
+            return false;
+        };
+        self.source_chars_since_translation >= TRANSLATION_STALL_MIN_SOURCE_CHARS
+            && self.elapsed_ms().saturating_sub(since_ms) >= TRANSLATION_STALL_TIMEOUT_MS
     }
 
     fn adapt(&mut self, events: Vec<LiveTranslateServerEvent>) -> Vec<LiveTranslateServerEvent> {
@@ -182,7 +236,45 @@ impl GeminiTranscriptPairCommitter {
         self.source_language = None;
         self.discard_current_turn = false;
         self.turn_complete_received = false;
+        self.source_unanswered_since_ms = None;
+        self.source_chars_since_translation = 0;
+        self.last_source_draft_chars = 0;
     }
+}
+
+#[derive(Default)]
+struct AudioStallTracker {
+    unanswered_speech_since: Option<std::time::Instant>,
+    audible_frames_sent: usize,
+}
+
+impl AudioStallTracker {
+    fn note_sent_frames(&mut self, audible: bool, frame_count: usize, now: std::time::Instant) {
+        if !audible || frame_count == 0 {
+            return;
+        }
+        self.unanswered_speech_since.get_or_insert(now);
+        self.audible_frames_sent = self.audible_frames_sent.saturating_add(frame_count);
+    }
+
+    fn note_server_transcript(&mut self) {
+        self.unanswered_speech_since = None;
+        self.audible_frames_sent = 0;
+    }
+
+    fn is_stalled(&self, now: std::time::Instant) -> bool {
+        self.audible_frames_sent >= FULL_SILENCE_STALL_MIN_AUDIBLE_FRAMES
+            && self.unanswered_speech_since.is_some_and(|since| {
+                now.saturating_duration_since(since) >= FULL_SILENCE_STALL_TIMEOUT
+            })
+    }
+}
+
+fn pcm16_has_speech(pcm_data: &[u8]) -> bool {
+    pcm_data.chunks_exact(2).any(|sample| {
+        let value = i16::from_le_bytes([sample[0], sample[1]]);
+        value.saturating_abs() >= SPEECH_PEAK_THRESHOLD
+    })
 }
 
 struct Inner {
@@ -195,6 +287,7 @@ struct Inner {
     rotation_notify: Notify,
     pending_audio: Mutex<Vec<u8>>,
     committer: Mutex<GeminiTranscriptPairCommitter>,
+    audio_stall: std::sync::Mutex<AudioStallTracker>,
     ready: AtomicBool,
     is_closing: AtomicBool,
     received_final_turn: AtomicBool,
@@ -203,6 +296,7 @@ struct Inner {
     transcript_notify: Notify,
     turn_boundary_epoch: AtomicU64,
     pong_notify: Notify,
+    last_server_activity: std::sync::Mutex<std::time::Instant>,
     generation: AtomicU64,
     #[cfg(test)]
     probe_transport_stop: std::sync::Mutex<Option<ProbeTransportStop>>,
@@ -243,14 +337,30 @@ impl GeminiLiveClient {
         self.events.content_revision()
     }
 
+    /// Elapsed time since the last valid server frame (transcript, control, or pong).
+    pub fn last_server_activity_elapsed(&self) -> Duration {
+        self.inner.last_server_activity.lock().unwrap().elapsed()
+    }
+
     pub async fn clear_content(&self) -> u64 {
         let _content = self.inner.content_lock.lock().await;
         cancel_normal_turn_boundary(&self.inner);
         let mut committer = self.inner.committer.lock().await;
         let pending_boundary = committer.turn_complete_received;
+        let retiring = pending_boundary
+            || self.inner.rotating.load(Ordering::SeqCst)
+            || self.inner.is_closing.load(Ordering::SeqCst);
         let active = committer.discard_current_turn || committer.has_pending();
         committer.reset();
-        committer.discard_current_turn = active;
+        self.inner
+            .audio_stall
+            .lock()
+            .unwrap()
+            .note_server_transcript();
+        // Only suppress late tails from a turn or socket that is already
+        // ending. Clearing mid-speech must allow subsequent live drafts to
+        // render immediately instead of blanking the overlay until a 2 s pause.
+        committer.discard_current_turn = retiring && active;
         committer.turn_complete_received = pending_boundary;
         let revision = self.events.advance_content_revision();
         // A boundary already observed before Clear still owns its late tails.
@@ -309,6 +419,7 @@ impl GeminiLiveClient {
                 rotation_notify: Notify::new(),
                 pending_audio: Mutex::new(Vec::new()),
                 committer: Mutex::new(GeminiTranscriptPairCommitter::default()),
+                audio_stall: std::sync::Mutex::new(AudioStallTracker::default()),
                 ready: AtomicBool::new(false),
                 is_closing: AtomicBool::new(false),
                 received_final_turn: AtomicBool::new(false),
@@ -317,6 +428,7 @@ impl GeminiLiveClient {
                 transcript_notify: Notify::new(),
                 turn_boundary_epoch: AtomicU64::new(0),
                 pong_notify: Notify::new(),
+                last_server_activity: std::sync::Mutex::new(std::time::Instant::now()),
                 generation: AtomicU64::new(0),
                 #[cfg(test)]
                 probe_transport_stop: std::sync::Mutex::new(None),
@@ -334,7 +446,7 @@ impl GeminiLiveClient {
     }
 
     pub async fn connect(&self) -> Result<(), GeminiLiveClientError> {
-        self.connect_with_timeout(Duration::from_secs(5)).await
+        self.connect_with_timeout(Duration::from_secs(10)).await
     }
 
     async fn connect_with_timeout(
@@ -376,6 +488,12 @@ impl GeminiLiveClient {
             .store(false, Ordering::SeqCst);
         self.inner.pending_audio.lock().await.clear();
         self.inner.committer.lock().await.reset();
+        self.inner
+            .audio_stall
+            .lock()
+            .unwrap()
+            .note_server_transcript();
+        *self.inner.last_server_activity.lock().unwrap() = std::time::Instant::now();
 
         let (setup_tx, mut setup_rx) = watch::channel(SetupState::Awaiting);
         let task = tokio::spawn(receive_loop(ReceiveContext {
@@ -461,13 +579,22 @@ impl GeminiLiveClient {
             pending.extend_from_slice(pcm_data);
             return Ok(());
         }
+        let audible = pcm16_has_speech(pcm_data);
         let messages = {
             let mut pending = self.inner.pending_audio.lock().await;
             pending.extend_from_slice(pcm_data);
             take_complete_audio_messages(&mut pending)?
         };
+        let sent_frames = messages.len();
         for message in messages {
             self.send_text(message).await?;
+        }
+        if sent_frames > 0 {
+            self.inner.audio_stall.lock().unwrap().note_sent_frames(
+                audible,
+                sent_frames,
+                std::time::Instant::now(),
+            );
         }
         Ok(())
     }
@@ -646,6 +773,12 @@ impl GeminiLiveClient {
         }
         self.inner.pending_audio.lock().await.clear();
         self.inner.committer.lock().await.reset();
+        self.inner
+            .audio_stall
+            .lock()
+            .unwrap()
+            .note_server_transcript();
+        *self.inner.last_server_activity.lock().unwrap() = std::time::Instant::now();
         self.inner.final_turn_notify.notify_waiters();
         self.inner.transcript_notify.notify_waiters();
     }
@@ -725,17 +858,51 @@ struct ReceiveContext {
     generation: u64,
 }
 
+fn decode_binary_event(data: &[u8]) -> Result<Vec<GeminiLiveServerEvent>, GeminiLiveProtocolError> {
+    let text = std::str::from_utf8(data).map_err(|_| GeminiLiveProtocolError::InvalidJSON)?;
+    GeminiLiveServerEvent::decode(text)
+}
+
 async fn receive_loop(mut context: ReceiveContext) {
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     loop {
         let message = tokio::select! {
             message = context.stream.next() => { let Some(message) = message else { break }; message },
             _ = tick.tick() => {
-                let _content = context.inner.content_lock.lock().await;
-                if context.inner.generation.load(Ordering::SeqCst) != context.generation { return; }
-                let mut committer = context.inner.committer.lock().await;
-                if !committer.turn_complete_received {
-                    emit_all_if_current(&context, committer.settle());
+                let stalled = {
+                    let _content = context.inner.content_lock.lock().await;
+                    if context.inner.generation.load(Ordering::SeqCst) != context.generation {
+                        return;
+                    }
+                    let mut committer = context.inner.committer.lock().await;
+                    if !committer.turn_complete_received {
+                        emit_all_if_current(&context, committer.settle());
+                    }
+                    *context.setup.borrow() == SetupState::Ready
+                        && !context.inner.is_closing.load(Ordering::SeqCst)
+                        && (committer.is_translation_stalled()
+                            || context
+                                .inner
+                                .audio_stall
+                                .lock()
+                                .unwrap()
+                                .is_stalled(std::time::Instant::now()))
+                };
+                if stalled {
+                    record_rotation(&context.inner, "geminiTranslationStallDetected");
+                    context
+                        .inner
+                        .audio_stall
+                        .lock()
+                        .unwrap()
+                        .note_server_transcript();
+                    match rotate_connection(&mut context).await {
+                        Ok(()) => continue,
+                        Err(_) => {
+                            fail_receive_loop(&context, "transport_error", GENERIC_TRANSPORT_ERROR).await;
+                            return;
+                        }
+                    }
                 }
                 continue;
             }
@@ -745,10 +912,9 @@ async fn receive_loop(mut context: ReceiveContext) {
         }
         let events = match message {
             Ok(Message::Text(text)) => GeminiLiveServerEvent::decode(&text),
-            Ok(Message::Binary(data)) => {
-                GeminiLiveServerEvent::decode(&String::from_utf8_lossy(&data))
-            }
+            Ok(Message::Binary(data)) => decode_binary_event(&data),
             Ok(Message::Pong(_)) => {
+                *context.inner.last_server_activity.lock().unwrap() = std::time::Instant::now();
                 context.inner.pong_notify.notify_waiters();
                 continue;
             }
@@ -833,9 +999,7 @@ async fn prepare_replacement(client: &GeminiLiveClient) -> Result<(Sink, Stream)
     while let Some(message) = stream.next().await {
         let events = match message.map_err(|_| ())? {
             Message::Text(text) => GeminiLiveServerEvent::decode(&text).map_err(|_| ())?,
-            Message::Binary(data) => {
-                GeminiLiveServerEvent::decode(&String::from_utf8_lossy(&data)).map_err(|_| ())?
-            }
+            Message::Binary(data) => decode_binary_event(&data).map_err(|_| ())?,
             Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => continue,
             Message::Close(_) => return Err(()),
         };
@@ -898,15 +1062,19 @@ async fn rotate_connection(context: &mut ReceiveContext) -> Result<(), ()> {
 
     // Continue reading late old-session output without mixing it into the new
     // session. A finite quiet drain precedes finalization and the socket switch.
+    // Once the deadline expires during unbroken speech, proceed cleanly with
+    // the already-ready replacement socket instead of failing the whole session.
     let deadline = tokio::time::Instant::now() + ROTATION_DRAIN_TIMEOUT;
     let mut quiet_since = tokio::time::Instant::now();
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(quiet_since + TAIL_QUIET_PERIOD) => break,
-            _ = tokio::time::sleep_until(deadline) => return Err(()),
+            _ = tokio::time::sleep_until(deadline) => break,
             message = context.stream.next() => {
                 let revision = inner.transcript_revision.load(Ordering::SeqCst);
-                process_rotation_message(context, message).await?;
+                if process_rotation_message(context, message).await.is_err() {
+                    break;
+                }
                 if inner.transcript_revision.load(Ordering::SeqCst) != revision {
                     quiet_since = tokio::time::Instant::now();
                 }
@@ -937,6 +1105,7 @@ async fn rotate_connection(context: &mut ReceiveContext) -> Result<(), ()> {
         client.send_text(message).await.map_err(|_| ())?;
     }
     record_rotation(&inner, "geminiConnectionRotated");
+    *inner.last_server_activity.lock().unwrap() = std::time::Instant::now();
     drop(handoff);
     // Close the retired transport without extending the audio-send barrier.
     drop(_send);
@@ -984,9 +1153,7 @@ async fn process_rotation_message(
     let message = message.ok_or(())?.map_err(|_| ())?;
     let events = match message {
         Message::Text(text) => GeminiLiveServerEvent::decode(&text).map_err(|_| ())?,
-        Message::Binary(data) => {
-            GeminiLiveServerEvent::decode(&String::from_utf8_lossy(&data)).map_err(|_| ())?
-        }
+        Message::Binary(data) => decode_binary_event(&data).map_err(|_| ())?,
         Message::Pong(_) => {
             context.inner.pong_notify.notify_waiters();
             return Ok(());
@@ -1050,6 +1217,7 @@ async fn handle_server_event(context: &ReceiveContext, event: GeminiLiveServerEv
 
     match event {
         GeminiLiveServerEvent::SetupComplete => {
+            *context.inner.last_server_activity.lock().unwrap() = std::time::Instant::now();
             if setup_is_awaiting {
                 emit_if_current(context, LiveTranslateServerEvent::SessionCreated);
                 emit_if_current(context, LiveTranslateServerEvent::SessionUpdated);
@@ -1067,6 +1235,15 @@ async fn handle_server_event(context: &ReceiveContext, event: GeminiLiveServerEv
             text,
             language_code,
         } => {
+            *context.inner.last_server_activity.lock().unwrap() = std::time::Instant::now();
+            if !text.trim().is_empty() {
+                context
+                    .inner
+                    .audio_stall
+                    .lock()
+                    .unwrap()
+                    .note_server_transcript();
+            }
             let events = {
                 let mut committer = context.inner.committer.lock().await;
                 let events = committer.append_source(&text, language_code);
@@ -1079,6 +1256,15 @@ async fn handle_server_event(context: &ReceiveContext, event: GeminiLiveServerEv
             emit_all_if_current(context, events);
         }
         GeminiLiveServerEvent::TranslationTranscript { text, .. } => {
+            *context.inner.last_server_activity.lock().unwrap() = std::time::Instant::now();
+            if !text.trim().is_empty() {
+                context
+                    .inner
+                    .audio_stall
+                    .lock()
+                    .unwrap()
+                    .note_server_transcript();
+            }
             let events = {
                 let mut committer = context.inner.committer.lock().await;
                 let events = committer.append_translation(&text);
@@ -1101,7 +1287,15 @@ async fn handle_server_event(context: &ReceiveContext, event: GeminiLiveServerEv
         }
         GeminiLiveServerEvent::Interrupted => {
             cancel_normal_turn_boundary(&context.inner);
-            context.inner.committer.lock().await.reset();
+            if context.inner.is_closing.load(Ordering::SeqCst) {
+                context.inner.committer.lock().await.reset();
+            } else {
+                // During active continuous speech, preserve any already-paired
+                // block before resetting for the next turn instead of dropping
+                // the entire uncommitted paragraph.
+                let events = context.inner.committer.lock().await.finish_turn();
+                emit_all_if_current(context, events);
+            }
         }
         GeminiLiveServerEvent::GoAway => {
             #[cfg(test)]
@@ -1190,14 +1384,21 @@ async fn publish_turn_after_transcript_quiet(
     boundary: TranscriptBoundary,
     publish_session_finished: bool,
 ) -> Option<()> {
+    let max_deadline = match boundary {
+        TranscriptBoundary::Normal(_) => {
+            Some(tokio::time::Instant::now() + NORMAL_TURN_TAIL_MAX_WAIT)
+        }
+        TranscriptBoundary::Closing => None,
+    };
     loop {
-        let revision = wait_for_transcript_quiet(inner, generation, boundary).await?;
+        let revision = wait_for_transcript_quiet(inner, generation, boundary, max_deadline).await?;
         let _content = inner.content_lock.lock().await;
         let mut committer = inner.committer.lock().await;
         if !transcript_boundary_is_current(inner, generation, boundary) {
             return None;
         }
-        if inner.transcript_revision.load(Ordering::SeqCst) != revision {
+        let deadline_reached = max_deadline.is_some_and(|d| tokio::time::Instant::now() >= d);
+        if !deadline_reached && inner.transcript_revision.load(Ordering::SeqCst) != revision {
             drop(committer);
             continue;
         }
@@ -1218,12 +1419,16 @@ async fn wait_for_transcript_quiet(
     inner: &Arc<Inner>,
     generation: u64,
     boundary: TranscriptBoundary,
+    max_deadline: Option<tokio::time::Instant>,
 ) -> Option<u64> {
     loop {
         if !transcript_boundary_is_current(inner, generation, boundary) {
             return None;
         }
         let revision = inner.transcript_revision.load(Ordering::SeqCst);
+        if max_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+            return Some(revision);
+        }
         let changed = inner.transcript_notify.notified();
         tokio::pin!(changed);
         changed.as_mut().enable();
@@ -1232,10 +1437,21 @@ async fn wait_for_transcript_quiet(
         {
             continue;
         }
-        if tokio::time::timeout(TAIL_QUIET_PERIOD, changed)
-            .await
-            .is_ok()
-        {
+        let quiet_period = match boundary {
+            TranscriptBoundary::Normal(_) => NORMAL_TURN_TAIL_QUIET_PERIOD,
+            TranscriptBoundary::Closing => TAIL_QUIET_PERIOD,
+        };
+        let wait = match max_deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                quiet_period.min(remaining)
+            }
+            None => quiet_period,
+        };
+        if wait.is_zero() {
+            return Some(revision);
+        }
+        if tokio::time::timeout(wait, changed).await.is_ok() {
             continue;
         }
         return Some(revision);
@@ -1400,6 +1616,40 @@ mod tests {
         assert!(receiver.try_recv().is_err());
     }
 
+    #[tokio::test]
+    async fn clear_content_mid_speech_renders_subsequent_drafts_immediately() {
+        let (sender, _receiver) = provider_event_channel();
+        let client = GeminiLiveClient::with_endpoint(
+            "test-key-not-real",
+            TargetLanguage::Japanese,
+            sender,
+            url::Url::parse("ws://127.0.0.1:1/live").unwrap(),
+            false,
+        )
+        .unwrap();
+        {
+            let mut committer = client.inner.committer.lock().await;
+            committer.append_source("old continuous speech", None);
+            committer.append_translation("旧的连续译文");
+            assert!(!committer.turn_complete_received);
+            assert!(committer.has_pending());
+        }
+        assert_eq!(client.clear_content().await, 1);
+        let mut committer = client.inner.committer.lock().await;
+        assert!(!committer.has_pending());
+        assert!(!committer.discard_current_turn);
+        let source_events = committer.append_source("next phrase", Some("en".into()));
+        assert!(matches!(
+            source_events.as_slice(),
+            [LiveTranslateServerEvent::SourceDraft { text, .. }] if text == "next phrase"
+        ));
+        let translation_events = committer.append_translation("下一句译文");
+        assert!(matches!(
+            translation_events.as_slice(),
+            [LiveTranslateServerEvent::TranslationDraft(text)] if text == "下一句译文"
+        ));
+    }
+
     use super::*;
     use crate::clients::provider_events::{provider_event_channel, ProviderEventReceiver};
     use base64::Engine;
@@ -1541,7 +1791,12 @@ mod tests {
                 mimi_core::translation_policy::GEMINI_FINISH_TIMEOUT_MS,
             ))
             .await;
-        assert!(started.elapsed() >= Duration::from_millis(2_100));
+        assert!(
+            started.elapsed()
+                >= Duration::from_millis(
+                    mimi_core::openai_transcript_committer::GEMINI_TRANSCRIPT_QUIET_MS + 100
+                )
+        );
         assert!(started.elapsed() < Duration::from_millis(4_000));
         let mut pairs = Vec::new();
         let mut finished = 0;
@@ -1669,7 +1924,7 @@ mod tests {
                         translation,
                         ..
                     } => {
-                        assert!(quiet_started.elapsed() >= Duration::from_millis(1_900));
+                        assert!(quiet_started.elapsed() >= Duration::from_millis(700));
                         assert_eq!(translation, expected);
                         reducer.apply(SubtitleEvent::FinalPair {
                             source,
@@ -1718,10 +1973,7 @@ mod tests {
 
     fn assert_setup(message: Message) {
         let setup: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
-        assert_eq!(
-            setup["setup"]["model"],
-            "models/gemini-3.5-live-translate-preview"
-        );
+        assert_eq!(setup["setup"]["model"], "models/gemini-4-live-translate");
         assert_eq!(
             setup["setup"]["generationConfig"]["translationConfig"]["targetLanguageCode"],
             "ja"
@@ -2574,7 +2826,7 @@ mod tests {
                     ))
                     .await
                     .unwrap();
-                tokio::time::sleep(TAIL_QUIET_PERIOD + Duration::from_millis(100)).await;
+                tokio::time::sleep(NORMAL_TURN_TAIL_QUIET_PERIOD + Duration::from_millis(100)).await;
                 socket
                     .send(Message::Text(
                         r#"{"serverContent":{"inputTranscription":{"text":"Next sentence."},"outputTranscription":{"text":"次の文。"},"turnComplete":true}}"#.into(),
@@ -2778,5 +3030,60 @@ mod tests {
         client.disconnect().await;
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn translation_stall_detector_requires_sustained_unanswered_source_and_resets_on_output() {
+        let mut committer = GeminiTranscriptPairCommitter::default();
+        assert!(!committer.is_translation_stalled());
+
+        // Short unanswered source never triggers stall detection.
+        committer.append_source("短句测试", Some("zh".into()));
+        committer.clock =
+            std::time::Instant::now() - Duration::from_millis(TRANSLATION_STALL_TIMEOUT_MS + 500);
+        assert!(!committer.is_translation_stalled());
+
+        // Once substantial source text arrives with zero translation for >= timeout,
+        // stall detection triggers.
+        committer.source_unanswered_since_ms = Some(0);
+        committer.append_source(
+            "这是一段持续不断的长语音输入用来模拟模型只识别原文但完全停止输出译文的假死状态",
+            Some("zh".into()),
+        );
+        assert!(committer.is_translation_stalled());
+
+        // Any translation chunk immediately clears the stall state.
+        committer.append_translation("This is a translation.");
+        assert!(!committer.is_translation_stalled());
+    }
+
+    #[test]
+    fn full_silence_audio_stall_tracker_requires_sustained_audible_speech_and_resets_on_transcript()
+    {
+        let mut tracker = AudioStallTracker::default();
+        let t0 = std::time::Instant::now();
+        assert!(!tracker.is_stalled(t0));
+
+        // Silence frames (peak < 600) never trip the detector.
+        let silent_pcm = vec![0u8; 3200];
+        assert!(!pcm16_has_speech(&silent_pcm));
+        tracker.note_sent_frames(false, 100, t0);
+        assert!(!tracker.is_stalled(t0 + FULL_SILENCE_STALL_TIMEOUT + Duration::from_secs(1)));
+
+        // Audible speech frames (< 30 frames) do not trip early.
+        let mut speech_pcm = vec![0u8; 3200];
+        speech_pcm[0..2].copy_from_slice(&2000i16.to_le_bytes());
+        assert!(pcm16_has_speech(&speech_pcm));
+        tracker.note_sent_frames(true, FULL_SILENCE_STALL_MIN_AUDIBLE_FRAMES - 1, t0);
+        assert!(!tracker.is_stalled(t0 + FULL_SILENCE_STALL_TIMEOUT + Duration::from_secs(1)));
+
+        // Sustained audible speech with zero server transcripts trips at timeout.
+        tracker.note_sent_frames(true, 1, t0 + Duration::from_secs(3));
+        assert!(!tracker.is_stalled(t0 + FULL_SILENCE_STALL_TIMEOUT - Duration::from_millis(1)));
+        assert!(tracker.is_stalled(t0 + FULL_SILENCE_STALL_TIMEOUT));
+
+        // Any server transcript resets the tracker immediately.
+        tracker.note_server_transcript();
+        assert!(!tracker.is_stalled(t0 + FULL_SILENCE_STALL_TIMEOUT + Duration::from_secs(10)));
     }
 }

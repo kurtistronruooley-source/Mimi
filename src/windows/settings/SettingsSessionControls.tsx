@@ -17,6 +17,9 @@ interface SettingsSessionControlsProps {
   immersive: boolean;
   immersiveSpeechOnly?: boolean;
   selectionSpeechMode?: boolean;
+  proxyStatus?: { state: "inactive" | "starting" | "connected" | "error"; delayMs: number | null; error: string | null } | null;
+  switchingProxy?: boolean;
+  onSwitchProxy?: () => void;
   canConfigure: boolean;
   actionFailed: boolean;
   nativeShortcuts: boolean;
@@ -50,6 +53,33 @@ export function SettingsSessionControls(props: SettingsSessionControlsProps) {
         <span id="settings-session-status" className="settings-session-status" data-status={props.status} aria-live="polite">
           <span aria-hidden="true" />{props.statusText}
         </span>
+        {props.proxyStatus && props.proxyStatus.state !== "inactive" && (
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <span
+              className="settings-session-status"
+              data-status={props.proxyStatus.state === "connected" ? "listening" : props.proxyStatus.state === "error" ? "error" : "connecting"}
+              title={props.proxyStatus.delayMs ? `当前节点延迟 ${props.proxyStatus.delayMs}ms` : undefined}
+              aria-live="polite"
+            >
+              <span aria-hidden="true" />
+              {props.proxyStatus.state === "connected"
+                ? `加速节点获取正常 · 节点网络连接正常${props.proxyStatus.delayMs ? ` (${props.proxyStatus.delayMs}ms)` : ""}`
+                : props.proxyStatus.state === "starting" || props.switchingProxy
+                  ? "加速节点获取正常 · 正在检测网络…"
+                  : "加速节点已获取 · 节点网络连接异常"}
+            </span>
+            {props.onSwitchProxy && (
+              <button
+                type="button"
+                className="settings-button settings-button--quiet settings-button--compact"
+                disabled={props.switchingProxy || props.proxyStatus.state === "starting"}
+                onClick={props.onSwitchProxy}
+              >
+                {props.switchingProxy || props.proxyStatus.state === "starting" ? "切换中…" : "切换节点"}
+              </button>
+            )}
+          </div>
+        )}
         {props.canConfigure && !props.errorMessage && <button type="button" className="settings-button settings-button--quiet settings-button--compact" onClick={props.onConfigure}>{I18N.settings.configureService}</button>}
       </div>
       <div className="settings-session-control__actions">

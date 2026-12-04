@@ -2,7 +2,7 @@
 
 use crate::core::models::TargetLanguage;
 use base64::Engine;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -27,7 +27,7 @@ pub enum GeminiLiveProtocolError {
 pub struct GeminiLiveEndpoint;
 
 impl GeminiLiveEndpoint {
-    pub const MODEL: &'static str = "gemini-3.5-live-translate-preview";
+    pub const MODEL: &'static str = "gemini-4-live-translate";
     pub const SAMPLE_RATE_HZ: u32 = 16_000;
     pub const CHANNEL_COUNT: u16 = 1;
     pub const BITS_PER_SAMPLE: u16 = 16;
@@ -77,14 +77,20 @@ impl GeminiLiveRequestEncoder {
                 actual_bytes: pcm_data.len(),
             });
         }
-        Ok(json!({
-            "realtimeInput": {
-                "audio": {
-                    "data": base64::engine::general_purpose::STANDARD.encode(pcm_data),
-                    "mimeType": GeminiLiveEndpoint::AUDIO_MIME_TYPE
-                }
-            }
-        }))
+        let mut audio = Map::new();
+        audio.insert(
+            "data".into(),
+            Value::String(base64::engine::general_purpose::STANDARD.encode(pcm_data)),
+        );
+        audio.insert(
+            "mimeType".into(),
+            GeminiLiveEndpoint::AUDIO_MIME_TYPE.into(),
+        );
+        let mut input = Map::new();
+        input.insert("audio".into(), Value::Object(audio));
+        let mut message = Map::new();
+        message.insert("realtimeInput".into(), Value::Object(input));
+        Ok(Value::Object(message))
     }
 
     pub fn audio_stream_end() -> Value {
@@ -96,7 +102,7 @@ impl GeminiLiveRequestEncoder {
     }
 }
 
-/// Exact gemini-3.5-live-translate-preview catalog, expressed in Mimi codes.
+/// Exact gemini-4-live-translate catalog, expressed in Mimi codes.
 /// https://ai.google.dev/gemini-api/docs/live-api/live-translate#supported-languages
 /// Norwegian uses the documented `no` alias; `nb` is not a separate language.
 pub const LANGUAGE_CODES: &[&str] = &[
@@ -361,10 +367,7 @@ mod tests {
     #[test]
     fn setup_enables_audio_both_transcripts_and_live_translation() {
         let value = GeminiLiveRequestEncoder::setup(TargetLanguage::Japanese).unwrap();
-        assert_eq!(
-            value["setup"]["model"],
-            "models/gemini-3.5-live-translate-preview"
-        );
+        assert_eq!(value["setup"]["model"], "models/gemini-4-live-translate");
         let generation = &value["setup"]["generationConfig"];
         assert_eq!(generation["responseModalities"], json!(["AUDIO"]));
         assert_eq!(value["setup"]["inputAudioTranscription"], json!({}));
@@ -398,10 +401,15 @@ mod tests {
                 .unwrap(),
             frame
         );
-        assert!(matches!(
-            GeminiLiveRequestEncoder::audio(&frame[..frame.len() - 1]),
-            Err(GeminiLiveProtocolError::InvalidAudioFrame { .. })
-        ));
+        for actual_bytes in [0, frame.len() - 1, frame.len() + 1] {
+            assert_eq!(
+                GeminiLiveRequestEncoder::audio(&vec![0; actual_bytes]),
+                Err(GeminiLiveProtocolError::InvalidAudioFrame {
+                    expected_bytes: frame.len(),
+                    actual_bytes,
+                })
+            );
+        }
         assert_eq!(
             GeminiLiveRequestEncoder::audio_stream_end(),
             json!({"realtimeInput": {"audioStreamEnd": true}})

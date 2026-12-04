@@ -4,6 +4,26 @@ import { DetachedSpeechContext } from "./speechLayerContext";
 import { observeSpeech, speechError, speechPlay, useSpeechState } from "../../lib/speech";
 import "./caption-speech.css";
 
+export function SpeechStatusIcon({ phase }: { phase: "idle" | "loading" | "playing" }) {
+  if (phase === "loading") {
+    return <span className="caption-speaker-spinner" aria-hidden="true" />;
+  }
+  if (phase === "playing") {
+    return (
+      <svg className="caption-speaker-icon caption-speaker-icon--playing" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <rect className="caption-speaker-stop" x="3.5" y="7.5" width="7" height="9" rx="1.5" fill="currentColor" stroke="none" />
+        <path className="caption-speaker-wave" d="M14 8v8M17.5 5.5v13M21 9.5v5" />
+      </svg>
+    );
+  }
+  return (
+    <svg className="caption-speaker-icon caption-speaker-icon--idle" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M11 5 6 9H3v6h3l5 4V5Z" />
+      <path d="M15.5 8.5a5 5 0 0 1 0 7" />
+    </svg>
+  );
+}
+
 export function CaptionSpeaker({ reference, detachedButton = false, onFailure }: { reference: string; detachedButton?: boolean; onFailure?: () => void }) {
   const placeholder = useContext(DetachedSpeechContext);
   const state = useSpeechState(), [error, setError] = useState("");
@@ -32,7 +52,7 @@ export function CaptionSpeaker({ reference, detachedButton = false, onFailure }:
   return <span className="caption-speaker-wrap" data-overlay-interactive style={detachedButton ? { marginLeft: 0 } : undefined}>
     <button type="button" className={`caption-speaker${synthesizing ? " caption-speaker--loading" : playing ? " caption-speaker--playing" : ""}`} aria-label={label} title={title} aria-pressed={active} aria-busy={synthesizing || undefined}
       onPointerDown={e => e.stopPropagation()} onClick={e => { e.stopPropagation(); setError(""); void speechPlay(reference).catch(err => { if (onFailure) onFailure(); else setError(speechError(err)); }); }}>
-      {synthesizing ? <span className="caption-speaker-spinner" aria-hidden="true" /> : <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">{playing ? <><path d="M11 5 6 9H3v6h3l5 4V5Z"/><path className="caption-speaker-wave" d="M15 8a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/></> : <><path d="M11 5 6 9H3v6h3l5 4V5Z"/><path d="M15 8a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/></>}</svg>}
+      <SpeechStatusIcon phase={synthesizing ? "loading" : playing ? "playing" : "idle"} />
     </button>{failure && !detachedButton && <span className="caption-speech-error" role="alert" onClick={e => e.stopPropagation()}>{failure}<button type="button" aria-label="关闭朗读提示" onClick={() => { setError(""); useSpeechState.setState({ error: null }); }}>×</button></span>}
   </span>;
 }

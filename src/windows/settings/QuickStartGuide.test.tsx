@@ -48,19 +48,19 @@ async function clickGuide() {
   await act(async () => host.querySelector<HTMLButtonElement>(".settings-guide-entry")!.click());
 }
 
-it.each(["zh", "en", "ja"] as const)("offers sentence dividers off by default and saves an explicit choice in %s", async (language) => {
+it.each(["zh", "en", "ja"] as const)("offers sentence dividers on by default and saves an explicit choice in %s", async (language) => {
   setStoredUiLanguage(language);
   await mount();
   const divider = host.querySelector<HTMLButtonElement>(`[role="switch"][aria-label="${I18N.settings.subtitleDividers}"]`)!;
-  expect(divider.getAttribute("aria-checked")).toBe("false");
+  expect(divider.getAttribute("aria-checked")).toBe("true");
   expect(host.textContent).toContain(I18N.settings.subtitleDividersHelp);
   expect(saveSettings).not.toHaveBeenCalled();
   await act(async () => divider.click());
-  expect(saveSettings).toHaveBeenCalledExactlyOnceWith({ showSubtitleDividers: true });
-  await act(async () => useStore.setState({ settings: { ...initial.settings, showSubtitleDividers: true } }));
-  expect(divider.getAttribute("aria-checked")).toBe("true");
+  expect(saveSettings).toHaveBeenCalledExactlyOnceWith({ showSubtitleDividers: false });
+  await act(async () => useStore.setState({ settings: { ...initial.settings, showSubtitleDividers: false } }));
+  expect(divider.getAttribute("aria-checked")).toBe("false");
   await act(async () => divider.click());
-  expect(saveSettings).toHaveBeenLastCalledWith({ showSubtitleDividers: false });
+  expect(saveSettings).toHaveBeenLastCalledWith({ showSubtitleDividers: true });
   expect(start).not.toHaveBeenCalled();
   expect(saveProfileCredentials).not.toHaveBeenCalled();
 });

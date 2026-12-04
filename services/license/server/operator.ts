@@ -40,7 +40,7 @@ if (command === "bootstrap") {
   let added = 0, skipped = 0;
   db.transaction(() => {
     for (const item of items) {
-      try { pool.save({ name: item.name, apiKey: item.apiKey, workspaceId: item.workspaceId, capacity: 5, enabled: true }, Date.now()); added++; }
+      try { pool.save({ name: item.name, provider: item.provider, apiKey: item.apiKey, workspaceId: item.workspaceId, capacity: 5, enabled: true }, Date.now()); added++; }
       catch (error) { if (error instanceof Error && error.message === "duplicate_key") skipped++; else throw new Error("Paired configuration import failed"); }
     }
   }).immediate();
@@ -61,7 +61,7 @@ if (command === "bootstrap") {
   console.log(JSON.stringify(raiseUntouchedDefaultQuota(db, Date.now())));
 } else if (command === "publish") {
   const [version, source] = process.argv.slice(3);
-  if (!version || !/^(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,3})$/.test(version) || !source) throw new Error("Usage: publish VERSION INSTALLER_PATH");
+  if (!version || !/^(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,3})(\.(0|[1-9]\d{0,3}))?$/.test(version) || !source) throw new Error("Usage: publish VERSION INSTALLER_PATH");
   const bytes = await readFile(resolve(source));
   if (bytes.length < 1024 || bytes.length > 64 * 1024 * 1024 || bytes[0] !== 0x4d || bytes[1] !== 0x5a) throw new Error("Expected Windows EXE installer, 1KiB to 64MiB.");
   const sha256 = createHash("sha256").update(bytes).digest("hex");

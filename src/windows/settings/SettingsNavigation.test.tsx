@@ -249,14 +249,14 @@ it("keeps an explicit subtitle save alive while the user navigates to another ca
   await mount();
   const size = host.querySelector<HTMLInputElement>('input[type="range"]')!;
   await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(size, "20");
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(size, "24");
     size.dispatchEvent(new Event("input", { bubbles: true }));
   });
-  expect(saveSettings).toHaveBeenCalledExactlyOnceWith({ fontSize: 20 });
+  expect(saveSettings).toHaveBeenCalledExactlyOnceWith({ fontSize: 24 });
   await select("diagnostics");
   await act(async () => complete());
   await select("subtitles");
-  expect(host.querySelector<HTMLInputElement>('input[type="range"]')?.value).toBe("20");
+  expect(host.querySelector<HTMLInputElement>('input[type="range"]')?.value).toBe("24");
 });
 
 it("preserves the saved subtitle size and allows selecting a larger reading size", async () => {

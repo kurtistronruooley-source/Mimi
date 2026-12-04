@@ -411,8 +411,18 @@ impl OverlayPresentationState {
 pub mod speech_layer;
 
 /// Windows speaker-only interaction belongs to a region-clipped companion,
-/// never to the full caption canvas. Other platforms keep their existing policy.
-pub fn overlay_click_through(locked: bool, immersive: bool, immersive_speech_only: bool) -> bool {
+/// never to the full caption canvas. When Selection Speech Mode is enabled in
+/// Immersive Mode, click-through is disabled so the user can directly select,
+/// double-click, and scroll subtitles on the overlay.
+pub fn overlay_click_through(
+    locked: bool,
+    immersive: bool,
+    immersive_speech_only: bool,
+    selection_speech_mode: bool,
+) -> bool {
+    if immersive && selection_speech_mode {
+        return false;
+    }
     if cfg!(target_os = "windows") {
         locked || immersive
     } else if immersive && immersive_speech_only {
@@ -850,12 +860,7 @@ impl OverlayWindowManager {
             .is_some_and(|state| state.settings.preferences().selection_speech_mode);
         speech_layer::sync(
             app,
-            is_active && !is_collapsed && is_immersive && speech_only,
-        );
-        #[cfg(target_os = "windows")]
-        immersive_input::sync(
-            app,
-            is_active && !is_collapsed && is_immersive && (selection_speech || !speech_only),
+            is_active && !is_collapsed && is_immersive && speech_only && !selection_speech,
         );
         if is_active {
             if click_through {
@@ -896,6 +901,12 @@ impl OverlayWindowManager {
             Self::sync_overlay_visibility(app, false);
             Self::update_locked(app, click_through);
         }
+        #[cfg(target_os = "windows")]
+        immersive_input::sync(
+            app,
+            is_active && !is_collapsed && is_immersive && !selection_speech && !speech_only,
+            false,
+        );
     }
 
     fn sync_overlay_visibility(app: &AppHandle, is_active: bool) {
@@ -2660,14 +2671,14 @@ impl OverlayControlWindowManager {
     pub const DEFAULT_ISLAND_WIDTH: f64 = 200.0;
     pub const ISLAND_HEIGHT: f64 = 30.0;
     const MIN_ISLAND_WIDTH: f64 = 80.0;
-    const MAX_ISLAND_WIDTH: f64 = 640.0;
-    pub const PANEL_WIDTH: f64 = 280.0;
+    const MAX_ISLAND_WIDTH: f64 = 1200.0;
+    pub const PANEL_WIDTH: f64 = 332.0;
     // Matches the compact control panel on first open; React
     // immediately replaces it with the measured provider/locale-specific
     // height, but this default avoids a visible clipped first frame.
     pub const DEFAULT_PANEL_HEIGHT: f64 = 270.0;
     const MIN_PANEL_HEIGHT: f64 = 132.0;
-    const MAX_PANEL_HEIGHT: f64 = 520.0;
+    const MAX_PANEL_HEIGHT: f64 = 580.0;
     const ANCHOR_OFFSET_X: f64 = 18.0;
     const ANCHOR_OFFSET_Y: f64 = 16.0;
     const WORK_AREA_MARGIN: f64 = 8.0;
@@ -2754,6 +2765,8 @@ impl OverlayControlWindowManager {
                 != Some(true);
         if mode_changed || visible_surface_needs_restore {
             Self::apply_mode(app, next, false);
+        } else if next != OverlayControlMode::Hidden {
+            Self::apply_geometry(app, next);
         }
     }
 
@@ -2850,7 +2863,9 @@ impl OverlayControlWindowManager {
             let Some(state) = current_app.try_state::<OverlayControlState>() else {
                 return;
             };
-            if state.set_island_width(width, zoom) && state.mode() == OverlayControlMode::Island {
+            let changed = state.set_island_width(width, zoom);
+            if state.mode() == OverlayControlMode::Island {
+                let _ = changed;
                 Self::apply_geometry(&current_app, OverlayControlMode::Island);
             }
         });
@@ -2912,10 +2927,18 @@ impl OverlayControlWindowManager {
         if mode == OverlayControlMode::Hidden {
             let _ = window.hide();
             let _ = window.emit(OVERLAY_CONTROL_MODE_EVENT, mode);
+            if let Some(overlay) = app.get_webview_window("overlay") {
+                let _ = overlay.emit(OVERLAY_CONTROL_MODE_EVENT, mode);
+            }
+            #[cfg(target_os = "windows")]
+            immersive_input::refresh(app);
             return;
         }
 
         let _ = window.emit(OVERLAY_CONTROL_MODE_EVENT, mode);
+        if let Some(overlay) = app.get_webview_window("overlay") {
+            let _ = overlay.emit(OVERLAY_CONTROL_MODE_EVENT, mode);
+        }
         #[cfg(target_os = "linux")]
         if !Self::apply_geometry(app, mode) {
             return;
@@ -2970,7 +2993,7 @@ impl OverlayControlWindowManager {
         let is_immersive = app
             .try_state::<crate::commands::AppState>()
             .is_some_and(|state| state.settings.preferences().subtitle_blends_with_background);
-        let island_width = if mode == OverlayControlMode::Island {
+        let island_width = if mode == OverlayControlMode::Island && !is_immersive {
             app.get_webview_window("overlay")
                 .and_then(|parent| {
                     let width = parent.inner_size().ok()?.width as f64;
@@ -2978,14 +3001,7 @@ impl OverlayControlWindowManager {
                     Some(width / scale / zoom)
                 })
                 .filter(|width| width.is_finite() && *width > 0.0)
-                .map(|width| {
-                    let max_width = if is_immersive {
-                        (width - 36.0).max(80.0)
-                    } else {
-                        control_island_max_width(width)
-                    };
-                    island_width.min(max_width)
-                })
+                .map(|width| island_width.min(control_island_max_width(width)))
                 .unwrap_or(island_width)
         } else {
             island_width
@@ -3021,6 +3037,8 @@ impl OverlayControlWindowManager {
                 work_area.coordinate_scale,
             );
             set_desktop_position(&window, geometry.x, geometry.y);
+            #[cfg(target_os = "windows")]
+            immersive_input::refresh(app);
         }
         true
     }
@@ -3568,6 +3586,7 @@ mod geometry_tests {
         let mut preferences = Preferences {
             subtitle_display_mode: crate::core::models::SubtitleDisplayMode::Bilingual,
             font_size: 18.0,
+            source_layout: crate::settings_store::SourceLayout::Vertical,
             ..Preferences::default()
         };
         assert!(state.update_minimum_height(minimum_height_for_preferences(&preferences)));
@@ -3606,6 +3625,7 @@ mod geometry_tests {
         let mut preferences = Preferences {
             subtitle_display_mode: crate::core::models::SubtitleDisplayMode::Bilingual,
             font_size: 48.0,
+            source_layout: crate::settings_store::SourceLayout::Vertical,
             ..Preferences::default()
         };
         assert!(state.update_minimum_height(minimum_height_for_preferences(&preferences)));
@@ -3630,9 +3650,9 @@ mod geometry_tests {
             font_size: 48.0,
             ..Preferences::default()
         };
-        assert_eq!(minimum_height_for_preferences(&prefs), 480.0);
-        prefs.source_layout = crate::settings_store::SourceLayout::Horizontal;
         assert_eq!(minimum_height_for_preferences(&prefs), 284.0);
+        prefs.source_layout = crate::settings_store::SourceLayout::Vertical;
+        assert_eq!(minimum_height_for_preferences(&prefs), 480.0);
     }
 
     #[test]
@@ -3777,16 +3797,18 @@ mod geometry_tests {
 
     #[test]
     fn immersive_speech_only_uses_platform_specific_hit_testing() {
-        assert!(overlay_click_through(false, true, false));
+        assert!(overlay_click_through(false, true, false, false));
+        assert!(!overlay_click_through(false, true, false, true));
+        assert!(!overlay_click_through(true, true, false, true));
         assert_eq!(
-            overlay_click_through(false, true, true),
+            overlay_click_through(false, true, true, false),
             cfg!(target_os = "windows")
         );
-        assert!(!overlay_click_through(false, false, true));
+        assert!(!overlay_click_through(false, false, true, false));
         // An explicit lock still wins outside the speaker-only immersive mode.
-        assert!(overlay_click_through(true, false, true));
+        assert!(overlay_click_through(true, false, true, false));
         assert_eq!(
-            overlay_click_through(true, true, true),
+            overlay_click_through(true, true, true, false),
             cfg!(target_os = "windows")
         );
     }
@@ -4422,7 +4444,7 @@ mod geometry_tests {
             WORK_AREA,
         );
         assert_eq!(geometry.y, 900.0 + 30.0 - 356.0);
-        assert_eq!(geometry.width, 280.0);
+        assert_eq!(geometry.width, OverlayControlWindowManager::PANEL_WIDTH);
         assert_eq!(geometry.height, 356.0);
     }
 
@@ -4465,7 +4487,7 @@ mod geometry_tests {
         let work_area = LogicalWorkArea {
             x: 100.0,
             y: 50.0,
-            width: 320.0,
+            width: 380.0,
             height: 180.0,
             coordinate_scale: 1.0,
         };
@@ -4477,8 +4499,8 @@ mod geometry_tests {
             520.0,
             work_area,
         );
-        assert_eq!(geometry.x, 132.0);
-        assert_eq!(geometry.width, 280.0);
+        assert_eq!(geometry.x, 140.0);
+        assert_eq!(geometry.width, OverlayControlWindowManager::PANEL_WIDTH);
         assert_eq!(geometry.y, 58.0);
         assert_eq!(geometry.height, 164.0);
     }
@@ -4503,7 +4525,10 @@ mod geometry_tests {
                 WORK_AREA,
             );
             assert_eq!((island.x, island.y, island.width), (400.0, 300.0, width));
-            assert_eq!((panel.x, panel.y, panel.width), (400.0, 300.0, 280.0));
+            assert_eq!(
+                (panel.x, panel.y, panel.width),
+                (400.0, 300.0, OverlayControlWindowManager::PANEL_WIDTH)
+            );
         }
     }
 
@@ -4527,7 +4552,7 @@ mod geometry_tests {
     fn island_measurements_are_finite_rounded_and_bounded() {
         assert_eq!(measured_island_width(173.2), Some(174.0));
         assert_eq!(measured_island_width(2.0), Some(80.0));
-        assert_eq!(measured_island_width(10000.0), Some(640.0));
+        assert_eq!(measured_island_width(10000.0), Some(1200.0));
         assert_eq!(measured_island_width(f64::NAN), None);
         assert_eq!(measured_island_width(f64::INFINITY), None);
     }
@@ -4647,7 +4672,7 @@ mod geometry_tests {
                     );
                     let (css_width, css_height) = match mode {
                         OverlayControlMode::Island => (148.0, 30.0),
-                        _ => (280.0, 356.0),
+                        _ => (OverlayControlWindowManager::PANEL_WIDTH, 356.0),
                     };
                     assert!(
                         (geometry.width * css_area.coordinate_scale

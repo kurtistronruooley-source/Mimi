@@ -222,6 +222,8 @@ export function mergeSettingsSnapshot(
     subtitleBlendsWithBackground:
       draft.subtitleBlendsWithBackground ??
       current.subtitleBlendsWithBackground,
+    immersiveTextStyle: draft.immersiveTextStyle ?? current.immersiveTextStyle ?? "outline",
+    immersiveTextBold: draft.immersiveTextBold ?? current.immersiveTextBold ?? true,
     isOverlayLocked: draft.isOverlayLocked ?? current.isOverlayLocked,
     uiLanguage: draft.uiLanguage ?? current.uiLanguage,
     retainSessionHistory:

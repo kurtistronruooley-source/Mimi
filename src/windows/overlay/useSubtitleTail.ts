@@ -15,24 +15,35 @@ function useDisplayText(text: string, streamingProvider: boolean): string {
 export function useSubtitleTail(subtitles: SubtitleSnapshot, settings: SettingsSnapshot,
   signals: TranslationSignals, running: boolean, atomicProvider: boolean, sourceIdentity: string,
   streamingProvider = false, realtimePreview = false): LiveTail {
-  const previews = useMemo(() => visibleLiveSubtitles(subtitles, settings, signals.detectedLanguage,
+  // Gemini Live always streams translated output with echoTargetLanguage=true.
+  // In bilingual code-switching lessons (e.g. a Chinese teacher teaching English),
+  // inputTranscription can report detectedLanguage="zh" matching targetLanguage="zh",
+  // which would otherwise trigger same-language passthrough and show raw source in
+  // translation mode or drop the translation lane in bilingual mode.
+  const effectiveDetectedLanguage = streamingProvider && settings.sourceLanguage === "auto"
+    && settings.targetLanguage !== "original" && signals.detectedLanguage === settings.targetLanguage
+    ? null
+    : signals.detectedLanguage;
+  const previews = useMemo(() => visibleLiveSubtitles(subtitles, settings, effectiveDetectedLanguage,
     signals.isTranslationPending, signals.isTranslationTimedOut,
     atomicProvider && subtitles.previewPair !== undefined),
-  [subtitles, settings, signals.detectedLanguage, signals.isTranslationPending, signals.isTranslationTimedOut, atomicProvider]);
+  [subtitles, settings, effectiveDetectedLanguage, signals.isTranslationPending, signals.isTranslationTimedOut, atomicProvider]);
   const source = previews.find(preview => preview.kind === "source");
   const translation = previews.find(preview => preview.kind === "translation");
   const latestCommittedAt = subtitles.history.at(-1)?.createdAt ?? null;
   const streamIdentity = `${sourceIdentity}:${streamingProvider}`;
   const displaySource = useDisplayText(source?.text ?? "", streamingProvider);
   const displayTranslation = useDisplayText(translation?.text ?? "", streamingProvider);
-  const sourceText = useStableText(displaySource, realtimePreview || source === undefined || source.isFinal || source.isStable ? 0 : 180, 750,
-    `${streamIdentity}:${subtitleStreamKey(settings.subtitleDisplayMode, "source", source?.utteranceId, latestCommittedAt)}`);
+  const showFirstFromEmpty = subtitles.history.length === 0 && !subtitles.displayPairFinal;
+  const sourceText = useStableText(displaySource, realtimePreview || source === undefined || source.isFinal || source.isStable ? 0 : streamingProvider ? 100 : 180,
+    streamingProvider ? 250 : 750,
+    `${streamIdentity}:${subtitleStreamKey(settings.subtitleDisplayMode, "source", source?.utteranceId, latestCommittedAt)}`, showFirstFromEmpty);
   // Continuous output transcription is already translated. Keep a short
   // coalescing window with a non-resetting maximum, independent of source
   // activity and the backend's durable confirmation heuristic.
   const translationText = useStableText(displayTranslation, realtimePreview || translation === undefined || translation.isFinal || translation.isStable ? 0 : streamingProvider ? 100 : 400,
     streamingProvider ? 250 : 1_500,
-    `${streamIdentity}:${subtitleStreamKey(settings.subtitleDisplayMode, "translation", translation?.utteranceId, latestCommittedAt)}`);
+    `${streamIdentity}:${subtitleStreamKey(settings.subtitleDisplayMode, "translation", translation?.utteranceId, latestCommittedAt)}`, showFirstFromEmpty);
   const isStreaming = running && ((source !== undefined && !source.isFinal && !source.isStable) ||
     (translation !== undefined && !translation.isFinal && !translation.isStable));
   return useMemo(() => ({ source: sourceText || null, translation: translationText || null,

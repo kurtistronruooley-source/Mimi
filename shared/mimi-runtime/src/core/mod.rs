@@ -18,4 +18,5 @@ pub mod recovery;
 pub mod session;
 pub mod session_archive;
 pub mod silence_stop;
+pub mod simplified_chinese;
 pub mod subtitle_reducer;

@@ -5,7 +5,7 @@ use crate::core::diagnostics::{milliseconds, TranslationLatency, TranslationLate
 use crate::core::models::{SourceLanguage, TargetLanguage, UtteranceRole};
 use crate::core::protocols::live_translate::{
     AlibabaRealtimeEventDecoder, LiveTranslateEndpoint, LiveTranslateEventIdentity,
-    LiveTranslateRequestEncoder, LiveTranslateServerEvent,
+    LiveTranslateProtocolError, LiveTranslateRequestEncoder, LiveTranslateServerEvent,
 };
 use crate::core::provider::AlibabaRealtimeMode;
 use crate::pipeline_log;
@@ -655,8 +655,8 @@ async fn receive_loop(
     }
     while let Some(message) = stream.next().await {
         let wire = match message {
-            Ok(Message::Text(text)) => text.to_string(),
-            Ok(Message::Binary(data)) => String::from_utf8_lossy(&data).into_owned(),
+            Ok(Message::Text(text)) => Ok(text.to_string()),
+            Ok(Message::Binary(data)) => std::str::from_utf8(&data).map(str::to_owned),
             Ok(Message::Pong(_)) => {
                 inner.pong_notify.notify_waiters();
                 continue;
@@ -693,7 +693,10 @@ async fn receive_loop(
 
         let revision = events.content_revision();
         let _content = inner.content_lock.lock().await;
-        let decoded = inner.decoder.lock().await.decode(&wire);
+        let decoded = match wire {
+            Ok(wire) => inner.decoder.lock().await.decode(&wire),
+            Err(_) => Err(LiveTranslateProtocolError::InvalidJSON),
+        };
         let decoded = match decoded {
             Ok(decoded) => decoded,
             Err(_) => {

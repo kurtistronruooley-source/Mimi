@@ -4,14 +4,19 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SourceLayout {
-    #[default]
     Vertical,
+    #[default]
     Horizontal,
 }
 
 pub const MANAGED_PROFILE: &str = "teacher-cui-alibaba";
+pub const GOOGLE_MANAGED_PROFILE: &str = "teacher-cui-google";
 pub const WORKSPACE_SLOT: &str = "teacher-cui:workspace";
 pub const WORKSPACE_PLACEHOLDER: &str = "protected-workspace";
+
+pub fn is_managed_profile(profile_id: &str) -> bool {
+    matches!(profile_id, MANAGED_PROFILE | GOOGLE_MANAGED_PROFILE)
+}
 
 #[cfg(not(windows))]
 pub(super) mod protected {
@@ -616,6 +621,18 @@ pub(super) mod protected {
                     .as_deref(),
                 Some("ws-second")
             );
+            store
+                .provision_teacher_cui_with_provider(
+                    "google",
+                    "AQ.test-google-key-000000000000000000000000",
+                    "",
+                )
+                .unwrap();
+            assert_eq!(
+                store.active_profile().unwrap().id,
+                GOOGLE_MANAGED_PROFILE
+            );
+            assert!(store.configuration().is_ok());
             store.clear_teacher_cui_credential().unwrap();
             assert_eq!(
                 reopened
@@ -727,6 +744,9 @@ mod tests {
         assert_eq!(json["subtitle_display_mode"], "translation");
         assert_eq!(json["audio_input"], "system");
         assert_eq!(json["ui_language"], "zh");
+        assert_eq!(prefs.font_size, 20.0);
+        assert_eq!(prefs.source_layout, SourceLayout::Horizontal);
+        assert!(prefs.show_subtitle_dividers);
         assert!(!prefs.retain_session_history && !prefs.record_session_audio);
         for layout in [SourceLayout::Horizontal, SourceLayout::Vertical] {
             prefs.source_layout = layout;
@@ -735,7 +755,7 @@ mod tests {
             assert_eq!(restored.source_layout, layout);
         }
         let legacy: Preferences = serde_json::from_str("{}").unwrap();
-        assert_eq!(legacy.source_layout, SourceLayout::Vertical);
+        assert_eq!(legacy.source_layout, SourceLayout::Horizontal);
         assert_eq!(
             legacy.microphone_target_language,
             super::super::TargetLanguage::English

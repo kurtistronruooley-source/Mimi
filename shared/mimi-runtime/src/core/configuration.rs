@@ -697,10 +697,7 @@ mod tests {
         config.target_language = TargetLanguage::Original;
         assert_eq!(config.model_names(), ["qwen-audio-3.0-asr-flash-streaming"]);
         for (provider, model) in [
-            (
-                ProviderKind::GoogleGeminiLive,
-                "gemini-3.5-live-translate-preview",
-            ),
+            (ProviderKind::GoogleGeminiLive, "gemini-4-live-translate"),
             (ProviderKind::OpenAIRealtime, "gpt-realtime-translate"),
             (ProviderKind::XAIRealtime, "grok-voice-latest"),
         ] {

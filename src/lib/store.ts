@@ -38,6 +38,7 @@ import {
   sessionStop,
   sessionSwitchSourceLanguage,
   sessionSwitchTargetLanguage,
+  sessionSwitchMicrophoneTargetLanguage,
   sessionSwitchAudioInput,
   sessionSwitchSystemAudioTarget,
   sessionSwitchTranslationMode,
@@ -120,16 +121,16 @@ const INITIAL_SETTINGS: SettingsSnapshot = {
   targetLanguage: "zh",
   microphoneTargetLanguage: "en",
   translationMode: "turbo",
-  fontSize: 16,
+  fontSize: 20,
   subtitleFontFamily: "",
   subtitleBackgroundOpacity: 80,
   subtitleColor: "teal",
   microphoneSubtitleColor: "yellow",
-  sourceLayout: "vertical",
+  sourceLayout: "horizontal",
   subtitleAlignment: "center",
   subtitleDisplayMode: "translation",
   showIntermediateSubtitles: true,
-  showSubtitleDividers: false,
+  showSubtitleDividers: true,
   showSubtitleTimestamps: false,
   customSubtitleCountEnabled: false,
   visibleSubtitleCount: 3,
@@ -139,6 +140,8 @@ const INITIAL_SETTINGS: SettingsSnapshot = {
   subtitleBlendsWithBackground: false,
   immersiveSpeechOnly: false,
   selectionSpeechMode: false,
+  immersiveTextStyle: "outline",
+  immersiveTextBold: true,
   isOverlayLocked: false,
   uiLanguage: "zh",
   retainSessionHistory: false,
@@ -165,6 +168,7 @@ interface StoreState {
   clearSubtitles: () => Promise<void>;
   switchSourceLanguage: (language: SourceLanguage) => Promise<void>;
   switchTargetLanguage: (language: TargetLanguage) => Promise<void>;
+  switchMicrophoneTargetLanguage: (language: TargetLanguage) => Promise<void>;
   switchAudioInput: (input: AudioInput) => Promise<void>;
   switchSystemAudioTarget: (target: SystemAudioTarget) => Promise<void>;
   switchTranslationMode: (mode: TranslationMode) => Promise<void>;
@@ -428,6 +432,25 @@ export const useStore = create<StoreState>()((set, get) => ({
     const sources = sourceLanguagesForSettings(settings);
     if (!sources.includes(settings.sourceLanguage)) settings.sourceLanguage = sources[0] ?? settings.sourceLanguage;
     set({ settings });
+  },
+
+  switchMicrophoneTargetLanguage: async (language) => {
+    const current = get();
+    if (sessionSettingsAreChanging(current.session)) throw new Error("target_switch_busy");
+    const microphoneSettings = {
+      ...current.settings,
+      targetLanguage: current.settings.microphoneTargetLanguage ?? "en",
+      languageCapabilities: undefined,
+    };
+    const targets = targetLanguagesForSettings(microphoneSettings);
+    if (!targets.includes(language)) throw new Error("target_switch_unsupported");
+    if (isTauri) {
+      await sessionSwitchMicrophoneTargetLanguage(language);
+      return;
+    }
+    set((state) => ({
+      settings: { ...state.settings, microphoneTargetLanguage: language },
+    }));
   },
 
   switchTranslationMode: async (mode) => {

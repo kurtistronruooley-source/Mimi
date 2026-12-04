@@ -42,6 +42,7 @@ pub struct AuthSnapshot {
     pub update: Option<ClientRelease>,
     pub password_storage_error: bool,
     pub real_demo: bool,
+    pub proxy_status: Option<crate::local_proxy::ProxyStatusSnapshot>,
     pub messages: BTreeMap<String, String>,
 }
 
@@ -67,16 +68,24 @@ struct Verified {
     credential: Option<IssuedCredential>,
     speech_credential: Option<crate::speech::SpeechCredential>,
     #[serde(default)]
+    proxy_node: Option<crate::local_proxy::ProxyNodePayload>,
+    #[serde(default)]
     messages: BTreeMap<String, String>,
 }
 // Private authority response, never serialized or emitted over IPC.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct IssuedCredential {
+    #[serde(default = "default_issued_provider")]
+    provider: String,
     api_key: String,
+    #[serde(default)]
     workspace_id: String,
     key_id: String,
     version: u64,
+}
+fn default_issued_provider() -> String {
+    "alibaba".into()
 }
 #[derive(Deserialize)]
 struct Failure {
@@ -145,6 +154,7 @@ impl AuthState {
             update: self.update.clone(),
             password_storage_error: self.password_storage_error,
             real_demo: false,
+            proxy_status: None,
             messages: self.messages.clone(),
         }
     }
@@ -227,6 +237,7 @@ pub struct Authorization {
     installer: AsyncMutex<Option<(tempfile::TempPath, ClientRelease)>>,
     saved_password: SavedPasswordStore,
     quota: QuotaMeter,
+    last_proxy_failover: Mutex<Option<Instant>>,
 }
 
 fn real_demo_enabled(app: &AppHandle) -> bool {
@@ -242,12 +253,14 @@ fn real_demo_enabled(app: &AppHandle) -> bool {
     }
 }
 
-fn version_parts(version: &str) -> Option<[u32; 3]> {
+const CLIENT_PROTOCOL_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn version_parts(version: &str) -> Option<[u32; 4]> {
     let parts = version.split('.').collect::<Vec<_>>();
-    if parts.len() != 3 {
+    if !(3..=4).contains(&parts.len()) {
         return None;
     }
-    let mut result = [0; 3];
+    let mut result = [0; 4];
     for (index, part) in parts.iter().enumerate() {
         if part.len() > 4
             || part.is_empty()
@@ -262,7 +275,7 @@ fn version_parts(version: &str) -> Option<[u32; 3]> {
 }
 fn valid_release(release: &ClientRelease) -> bool {
     version_parts(&release.version)
-        .zip(version_parts(env!("CARGO_PKG_VERSION")))
+        .zip(version_parts(CLIENT_PROTOCOL_VERSION))
         .is_some_and(|(next, current)| next > current)
         && release.sha256.len() == 64
         && release.sha256.bytes().all(|b| b.is_ascii_hexdigit())
@@ -376,6 +389,7 @@ impl Authorization {
                     .map(|path| path.join("daily-usage")),
             ),
             saved_password: SavedPasswordStore::new(directory),
+            last_proxy_failover: Mutex::new(None),
         })
     }
 
@@ -399,12 +413,17 @@ impl Authorization {
                 update: None,
                 password_storage_error: false,
                 real_demo: self.real_demo,
+                proxy_status: None,
                 messages: BTreeMap::new(),
             };
         }
         let now = Instant::now();
         let mut snapshot = self.state.lock().unwrap().snapshot_at(now);
         if snapshot.authenticated {
+            snapshot.proxy_status = self
+                .app
+                .try_state::<crate::commands::AppState>()
+                .map(|state| state.session.local_proxy.status());
             snapshot.billing = self.billing.snapshot(now);
             if self.billing.is_billing() {
                 snapshot.quota = self.quota.snapshot(now);
@@ -435,6 +454,10 @@ impl Authorization {
                 );
             }
         }
+        snapshot.proxy_status = self
+            .app
+            .try_state::<crate::commands::AppState>()
+            .map(|state| state.session.local_proxy.status());
         snapshot
     }
 
@@ -522,14 +545,14 @@ impl Authorization {
         let status = response.status();
         if (status.is_server_error() && status.as_u16() != 503)
             || status.is_redirection()
-            || response.content_length().is_some_and(|n| n > 16384)
+            || response.content_length().is_some_and(|n| n > 32768)
         {
             return Reply::Unavailable;
         }
         let mut bytes = Vec::new();
         loop {
             match response.chunk().await {
-                Ok(Some(chunk)) if bytes.len() + chunk.len() <= 16384 => {
+                Ok(Some(chunk)) if bytes.len() + chunk.len() <= 32768 => {
                     bytes.extend_from_slice(&chunk)
                 }
                 Ok(None) => break,
@@ -557,6 +580,7 @@ impl Authorization {
         // Optional speech configuration must not make translation login fail.
         // Missing configuration clears a stale cached speech resource on login.
         let speech_credential = verified.speech_credential.take();
+        let proxy_node = verified.proxy_node.take();
         let quota = verified.quota.take().ok_or("authorization_unavailable")?;
         let billing = verified.billing.take().ok_or("authorization_unavailable")?;
         let provisioned = (|| -> Result<(), String> {
@@ -571,8 +595,11 @@ impl Authorization {
                 return Err("provider_credential_unavailable".into());
             }
             let settings = &self.app.state::<crate::commands::AppState>().settings;
-            let result =
-                settings.provision_teacher_cui(&credential.api_key, &credential.workspace_id);
+            let result = settings.provision_teacher_cui_with_provider(
+                &credential.provider,
+                &credential.api_key,
+                &credential.workspace_id,
+            );
             credential.api_key.clear();
             credential.workspace_id.clear();
             result?;
@@ -605,6 +632,20 @@ impl Authorization {
             .session
             .speech
             .provision(speech_credential);
+        let local_proxy = Arc::clone(
+            &self
+                .app
+                .state::<crate::commands::AppState>()
+                .session
+                .local_proxy,
+        );
+        let app_for_proxy = self.app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            local_proxy.apply(proxy_node);
+            if let Some(state) = app_for_proxy.try_state::<crate::commands::AppState>() {
+                state.session.authorization.publish();
+            }
+        });
         let _ = crate::commands::emit_settings_snapshot(
             &self.app,
             &self.app.state::<crate::commands::AppState>().settings,
@@ -648,14 +689,14 @@ impl Authorization {
         } else {
             password
         };
-        if username.len() > 48 || !(8..=128).contains(&password.chars().count()) {
+        if username.len() > 48 || !(7..=128).contains(&password.chars().count()) {
             return Err("invalid_credentials".into());
         }
         self.state.lock().unwrap().pending = None;
         let quota_report = self.quota.prepare(&username)?;
         let billing_report = self.billing.prepare(&username)?;
         let requested_at = Instant::now();
-        let result = self.request("login", None, serde_json::json!({ "username": username, "password": password, "version": env!("CARGO_PKG_VERSION"), "quotaReport": quota_report, "billingReport": billing_report })).await;
+        let result = self.request("login", None, serde_json::json!({ "username": username, "password": password, "version": CLIENT_PROTOCOL_VERSION, "quotaReport": quota_report, "billingReport": billing_report })).await;
         match result {
             Reply::Success(value) => self.accept(value, requested_at).await?,
             Reply::Rejected(error) if error.code == "takeover_required" => {
@@ -741,6 +782,7 @@ impl Authorization {
     ) -> Option<String> {
         let token = self.state.lock().unwrap().clear_session(reason, message);
         session.classroom.retire();
+        session.local_proxy.stop();
         self.publish();
         session.stop().await;
         let _ = self.quota.checkpoint();
@@ -772,6 +814,123 @@ impl Authorization {
         }
     }
 
+    pub async fn switch_proxy_node(
+        &self,
+        session: &Arc<SessionManager>,
+    ) -> Result<crate::local_proxy::ProxyStatusSnapshot, String> {
+        if self.ui_test || self.real_demo {
+            return Ok(session.local_proxy.status());
+        }
+        let (token, generation) = {
+            let state = self.state.lock().unwrap();
+            let Some(token) = state.session.as_ref().map(|s| s.token.clone()) else {
+                return Err("authorization_required".into());
+            };
+            (token, state.generation)
+        };
+        let (translating, sources) = session.authorization_usage();
+        let billing_report = self
+            .billing
+            .report()
+            .map_err(|_| "authorization_unavailable".to_string())?;
+        let proxy_version = session.local_proxy.version();
+        let previous_status = session.local_proxy.mark_switching();
+        self.publish();
+
+        let requested_at = Instant::now();
+        let result = self
+            .request(
+                "heartbeat",
+                Some(&token),
+                serde_json::json!({
+                    "translating": translating,
+                    "audioSources": sources,
+                    "quotaReport": self.quota.report(),
+                    "billingReport": billing_report,
+                    "proxyVersion": proxy_version,
+                    "proxySwitchRequested": true,
+                }),
+            )
+            .await;
+
+        let next_node = match result {
+            Reply::Success(value) => {
+                let mut verified: Verified = match serde_json::from_value(value) {
+                    Ok(verified) => verified,
+                    Err(_) => {
+                        session.local_proxy.restore_status(previous_status);
+                        self.publish();
+                        return Err("authorization_unavailable".into());
+                    }
+                };
+                let next_node = verified.proxy_node.take();
+                let _operation = self.operation.lock().await;
+                if self.state.lock().unwrap().generation != generation {
+                    session.local_proxy.restore_status(previous_status);
+                    self.publish();
+                    return Err("authorization_required".into());
+                }
+                if let Some(billing) = verified.billing.take() {
+                    let _ = self.billing.apply(billing, verified.server_time, requested_at);
+                }
+                if let Some(quota) = verified.quota.take() {
+                    let _ = self.quota.apply(quota, verified.server_time, requested_at);
+                }
+                let _ = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .apply_verified(verified, requested_at, false);
+                next_node
+            }
+            Reply::Rejected(error) => {
+                session.local_proxy.restore_status(previous_status);
+                if let Some(reason) = heartbeat_denial_reason(&error.code) {
+                    let _operation = self.operation.lock().await;
+                    if self.state.lock().unwrap().generation == generation {
+                        self.invalidate(session, reason, error.message).await;
+                    }
+                    return Err(reason.into());
+                }
+                self.publish();
+                return Err("proxy_switch_failed".into());
+            }
+            Reply::Unavailable => {
+                session.local_proxy.restore_status(previous_status);
+                self.publish();
+                return Err("proxy_switch_failed".into());
+            }
+        };
+
+        if let Some(node) = next_node {
+            let local_proxy = Arc::clone(&session.local_proxy);
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                local_proxy.apply(Some(node));
+            })
+            .await;
+            *self.last_proxy_failover.lock().unwrap() = Some(Instant::now());
+        } else {
+            session.local_proxy.restore_status(previous_status);
+        }
+        self.publish();
+        Ok(session.local_proxy.status())
+    }
+
+    /// Automatically rotates to another built-in proxy node during session
+    /// recovery after a failed reconnect attempt, throttled to avoid server churn.
+    pub async fn try_auto_switch_proxy_node(&self, session: &Arc<SessionManager>) -> bool {
+        if self.ui_test || self.real_demo || session.local_proxy.version().is_none() {
+            return false;
+        }
+        {
+            let last = self.last_proxy_failover.lock().unwrap();
+            if last.is_some_and(|at| at.elapsed() < Duration::from_secs(6)) {
+                return false;
+            }
+        }
+        self.switch_proxy_node(session).await.is_ok()
+    }
+
     pub async fn change_password(
         &self,
         session: &Arc<SessionManager>,
@@ -780,7 +939,7 @@ impl Authorization {
     ) -> Result<(), String> {
         let _operation = self.operation.lock().await;
         self.ensure()?;
-        if !(8..=128).contains(&new_password.chars().count()) {
+        if !(7..=128).contains(&new_password.chars().count()) {
             return Err("password_policy".into());
         }
         let token = self
@@ -903,7 +1062,7 @@ impl Authorization {
                             .request(
                                 "client-policy",
                                 None,
-                                serde_json::json!({ "version": env!("CARGO_PKG_VERSION") }),
+                                serde_json::json!({ "version": CLIENT_PROTOCOL_VERSION }),
                             )
                             .await
                         {
@@ -954,7 +1113,31 @@ impl Authorization {
                         auth_request.publish();
                         return;
                     };
-                    let result = auth_request.request("heartbeat", Some(&token), serde_json::json!({ "translating": translating, "audioSources": sources, "quotaReport": auth_request.quota.report(), "billingReport": billing_report })).await;
+                    let proxy_version = session_request.local_proxy.version();
+                    let auto_switch = if session_request.local_proxy.needs_failover() {
+                        let mut last = auth_request.last_proxy_failover.lock().unwrap();
+                        if last.is_none_or(|at| at.elapsed() >= Duration::from_secs(30)) {
+                            *last = Some(Instant::now());
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    let mut payload = serde_json::json!({
+                        "translating": translating,
+                        "audioSources": sources,
+                        "quotaReport": auth_request.quota.report(),
+                        "billingReport": billing_report,
+                        "proxyVersion": proxy_version,
+                    });
+                    if auto_switch {
+                        payload["proxySwitchRequested"] = serde_json::json!(true);
+                    }
+                    let result = auth_request
+                        .request("heartbeat", Some(&token), payload)
+                        .await;
                     let _operation = auth_request.operation.lock().await;
                     if auth_request.state.lock().unwrap().generation != generation {
                         return;
@@ -986,13 +1169,39 @@ impl Authorization {
                                     auth_request.mark_offline();
                                     return;
                                 }
+                                let next_proxy_node = verified.proxy_node.take();
                                 let applied = auth_request.state.lock().unwrap().apply_verified(
                                     verified,
                                     requested_at,
                                     false,
                                 );
                                 match applied {
-                                    Ok(()) => auth_request.publish(),
+                                    Ok(()) => {
+                                        if let Some(node) = next_proxy_node {
+                                            let local_proxy =
+                                                Arc::clone(&session_request.local_proxy);
+                                            let auth_for_proxy = Arc::clone(&auth_request);
+                                            let is_translating =
+                                                session_request.authorization_usage().0;
+                                            tauri::async_runtime::spawn_blocking(move || {
+                                                local_proxy.apply_or_defer(
+                                                    Some(node),
+                                                    is_translating,
+                                                );
+                                                auth_for_proxy.publish();
+                                            });
+                                        } else if !session_request.authorization_usage().0 {
+                                            let local_proxy =
+                                                Arc::clone(&session_request.local_proxy);
+                                            let auth_for_proxy = Arc::clone(&auth_request);
+                                            tauri::async_runtime::spawn_blocking(move || {
+                                                if local_proxy.apply_pending_if_any() {
+                                                    auth_for_proxy.publish();
+                                                }
+                                            });
+                                        }
+                                        auth_request.publish();
+                                    }
                                     Err("account_expired") => {
                                         auth_request
                                             .invalidate(&session_request, "account_expired", None)
@@ -1047,9 +1256,11 @@ impl Authorization {
         let update = update
             .filter(|u| u.required && valid_release(u))
             .ok_or("authorization_unavailable")?;
-        let mut state = self.state.lock().unwrap();
-        state.update = Some(update);
-        state.reason_message = message.filter(|value| valid_authority_message(value));
+        {
+            let mut state = self.state.lock().unwrap();
+            state.update = Some(update);
+            state.reason_message = message.filter(|value| valid_authority_message(value));
+        }
         self.publish();
         Ok(())
     }
@@ -1387,6 +1598,7 @@ mod tests {
             update: None,
             password_storage_error: false,
             real_demo: false,
+            proxy_status: None,
             messages: BTreeMap::new(),
         };
         let json = serde_json::to_string(&snapshot).unwrap();
@@ -1442,6 +1654,7 @@ mod tests {
             update,
             credential: None,
             speech_credential: None,
+            proxy_node: None,
             messages: BTreeMap::new(),
         }
     }
@@ -1458,7 +1671,7 @@ mod tests {
         let good = release();
         assert!(valid_release(&good));
         for version in [
-            env!("CARGO_PKG_VERSION"),
+            CLIENT_PROTOCOL_VERSION,
             "1.0.0",
             "01.2.3",
             "../setup",

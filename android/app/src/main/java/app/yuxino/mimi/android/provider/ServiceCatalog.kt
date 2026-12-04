@@ -19,7 +19,7 @@ enum class ServiceProvider(
         listOf(CredentialField("apiKey", "API Key")), OPENAI_REALTIME_ENDPOINT, OPENAI_REALTIME_MODEL),
     GEMINI("gemini", "Google Gemini", "Live Translation", 16000,
         listOf(CredentialField("apiKey", "API Key")),
-        "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent", "gemini-3.5-live-translate-preview"),
+        "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent", "gemini-4-live-translate"),
     AZURE("azure", "Azure OpenAI", "使用自己的 Azure 部署", 24000,
         listOf(CredentialField("endpoint", "资源地址", false), CredentialField("deployment", "翻译部署名称", false),
             CredentialField("transcriptionDeployment", "转写部署名称", false), CredentialField("apiKey", "API Key"))),

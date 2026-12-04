@@ -161,6 +161,10 @@ export interface SettingsSnapshot {
   immersiveSpeechOnly?: boolean;
   /** Allow selecting caption text and reveal an explicit read button. */
   selectionSpeechMode?: boolean;
+  /** Immersive text treatment; missing legacy snapshots use the outline. */
+  immersiveTextStyle?: ImmersiveTextStyle;
+  /** Immersive text bold weight toggle; missing legacy snapshots stay bold. */
+  immersiveTextBold?: boolean;
   isOverlayLocked: boolean;
   /** UI language override; `null` or `system` follows the system language. */
   uiLanguage: UiLanguage | null;
@@ -188,6 +192,7 @@ export type AudioSource = "system" | "microphone";
 export type AudioInput = AudioSource | "both";
 export type SystemAudioTarget = { kind: "system" } | { kind: "application"; id: string; name: string };
 export type PulseStyle = "syllable" | "ribbon";
+export type ImmersiveTextStyle = "outline" | "backdrop";
 export type SubtitleDisplayMode = "translation" | "bilingual" | "original";
 export type SubtitlePresetColor = "white" | "teal" | "yellow" | "green" | "pink";
 export type SubtitleColor = SubtitlePresetColor | `#${string}`;
@@ -219,6 +224,8 @@ export interface SettingsDraft {
   subtitleBlendsWithBackground?: boolean;
   immersiveSpeechOnly?: boolean;
   selectionSpeechMode?: boolean;
+  immersiveTextStyle?: ImmersiveTextStyle;
+  immersiveTextBold?: boolean;
   isOverlayLocked?: boolean;
   uiLanguage?: UiLanguage;
   retainSessionHistory?: boolean;

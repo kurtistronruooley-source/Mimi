@@ -9,7 +9,7 @@ export const secret = () => randomBytes(32).toString("base64url");
 // Eight copy-friendly ASCII characters from 48 cryptographically random bits.
 export const generateAccountPassword = () => randomBytes(6).toString("base64url");
 export const digest = (value: string) => createHash("sha256").update(value).digest("hex");
-export const passwordValid = (value: unknown): value is string => typeof value === "string" && [...value].length >= 8 && [...value].length <= 128;
+export const passwordValid = (value: unknown): value is string => typeof value === "string" && [...value].length >= 7 && [...value].length <= 128;
 // Administrator-only exception explicitly requested by the deployment owner.
 export const adminPasswordValid = (value: unknown): value is string => typeof value === "string" && value.length >= 9 && value.length <= 128;
 export const usernameValid = (value: unknown): value is string => typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{2,47}$/.test(value);
@@ -18,6 +18,8 @@ export const AUTHORIZATION_MESSAGE_CODES = [
   "daily_quota_exhausted", "account_expired", "account_disabled", "session_taken_over",
   "invalid_session", "key_capacity_exhausted", "authorization_unavailable", "update_required",
 ] as const;
+export type ProviderRoute = "alibaba" | "google";
+export const providerRouteValid = (value: unknown): value is ProviderRoute => value === "alibaba" || value === "google";
 export type AuthorizationMessageCode = typeof AUTHORIZATION_MESSAGE_CODES[number];
 export const DEFAULT_AUTHORIZATION_MESSAGES: Record<AuthorizationMessageCode, string> = {
   daily_quota_exhausted: "今日翻译额度已用完。北京时间零点恢复使用；如需继续，请联系管理员调整额度。",
@@ -31,7 +33,7 @@ export const DEFAULT_AUTHORIZATION_MESSAGES: Record<AuthorizationMessageCode, st
 };
 export const authorizationMessageValid = (value: unknown): value is string => typeof value === "string" && [...value].length <= 300 && ![...value].some(char => char < " " || char === "\u007f" || char === "<" || char === ">");
 export const hashPassword = (value: string) => argon2.hash(value, { type: argon2.argon2id, memoryCost: 19456, timeCost: 2, parallelism: 1 });
-export type Account = { id: string; username: string; owner_name: string; password_hash: string; role: "admin" | "student"; expires_at: number | null; disabled: number; created_at: number; daily_limit_minutes: number; quota_notice: string; account_notice: string };
+export type Account = { id: string; username: string; owner_name: string; password_hash: string; role: "admin" | "student"; expires_at: number | null; disabled: number; created_at: number; daily_limit_minutes: number; quota_notice: string; account_notice: string; provider_route: ProviderRoute; force_latest_version: number };
 export type LicenseSession = { token_hash: string; user_id: string; last_seen: number; created_at: number; ip: string; version: string; audio_sources: string; translating: number; quota_meter_id: string; billing_meter_id: string };
 
 export function openStore(path: string) {
@@ -96,10 +98,30 @@ export function openStore(path: string) {
       id TEXT PRIMARY KEY, name TEXT NOT NULL, encrypted TEXT NOT NULL,
       fingerprint TEXT NOT NULL UNIQUE, version INTEGER NOT NULL,
       capacity INTEGER NOT NULL CHECK(capacity BETWEEN 1 AND 5),
-      enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL
+      enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL,
+      health_status TEXT NOT NULL DEFAULT 'unknown',
+      health_error TEXT NOT NULL DEFAULT '',
+      last_checked_at INTEGER,
+      last_used_at INTEGER,
+      provider TEXT NOT NULL DEFAULT 'alibaba' CHECK(provider IN ('alibaba','google')),
+      priority INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS speech_configuration (
       id INTEGER PRIMARY KEY CHECK(id=1), encrypted TEXT NOT NULL, version INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS proxy_configuration (
+      id INTEGER PRIMARY KEY CHECK(id=1),
+      encrypted TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 0,
+      region_filter TEXT NOT NULL DEFAULT '',
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS proxy_leases (
+      token_hash TEXT PRIMARY KEY REFERENCES sessions(token_hash) ON DELETE CASCADE,
+      node_name TEXT NOT NULL,
+      node_version INTEGER NOT NULL,
+      created_at INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS key_leases (
       token_hash TEXT PRIMARY KEY REFERENCES sessions(token_hash) ON DELETE CASCADE,
@@ -113,11 +135,20 @@ export function openStore(path: string) {
     if (!columns.some(column => column.name === "daily_limit_minutes")) db.exec("ALTER TABLE accounts ADD COLUMN daily_limit_minutes INTEGER NOT NULL DEFAULT 60 CHECK(daily_limit_minutes BETWEEN 0 AND 1440)");
     if (!columns.some(column => column.name === "quota_notice")) db.exec("ALTER TABLE accounts ADD COLUMN quota_notice TEXT NOT NULL DEFAULT '由于模型费用昂贵，默认每日翻译时长为60分钟。'");
     if (!columns.some(column => column.name === "account_notice")) db.exec("ALTER TABLE accounts ADD COLUMN account_notice TEXT NOT NULL DEFAULT ''");
+    if (!columns.some(column => column.name === "provider_route")) db.exec("ALTER TABLE accounts ADD COLUMN provider_route TEXT NOT NULL DEFAULT 'alibaba'");
+    if (!columns.some(column => column.name === "force_latest_version")) db.exec("ALTER TABLE accounts ADD COLUMN force_latest_version INTEGER NOT NULL DEFAULT 0");
     for (const table of ["sessions", "takeovers"]) {
       const fields = db.pragma(`table_info(${table})`) as { name: string }[];
       if (!fields.some(column => column.name === "quota_meter_id")) db.exec(`ALTER TABLE ${table} ADD COLUMN quota_meter_id TEXT NOT NULL DEFAULT ''`);
     }
-    if (Number(db.pragma("user_version", { simple: true })) < 5) db.pragma("user_version=5");
+    const keyColumns = db.pragma("table_info(provider_keys)") as { name: string }[];
+    if (!keyColumns.some(column => column.name === "health_status")) db.exec("ALTER TABLE provider_keys ADD COLUMN health_status TEXT NOT NULL DEFAULT 'unknown'");
+    if (!keyColumns.some(column => column.name === "health_error")) db.exec("ALTER TABLE provider_keys ADD COLUMN health_error TEXT NOT NULL DEFAULT ''");
+    if (!keyColumns.some(column => column.name === "last_checked_at")) db.exec("ALTER TABLE provider_keys ADD COLUMN last_checked_at INTEGER");
+    if (!keyColumns.some(column => column.name === "last_used_at")) db.exec("ALTER TABLE provider_keys ADD COLUMN last_used_at INTEGER");
+    if (!keyColumns.some(column => column.name === "provider")) db.exec("ALTER TABLE provider_keys ADD COLUMN provider TEXT NOT NULL DEFAULT 'alibaba'");
+    if (!keyColumns.some(column => column.name === "priority")) db.exec("ALTER TABLE provider_keys ADD COLUMN priority INTEGER NOT NULL DEFAULT 0");
+    if (Number(db.pragma("user_version", { simple: true })) < 8) db.pragma("user_version=8");
   }).immediate();
   installBilling(db);
   return db;

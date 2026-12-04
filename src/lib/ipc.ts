@@ -128,6 +128,10 @@ export function sessionSwitchTargetLanguage(language: TargetLanguage): Promise<v
   return invoke("session_switch_target_language", { language });
 }
 
+export function sessionSwitchMicrophoneTargetLanguage(language: TargetLanguage): Promise<void> {
+  return invoke("session_switch_microphone_target_language", { language });
+}
+
 export function sessionSwitchTranslationMode(
   mode: TranslationMode,
 ): Promise<void> {

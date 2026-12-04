@@ -4,7 +4,7 @@
 use crate::core::models::{SourceLanguage, TargetLanguage, UtteranceRole};
 use crate::core::provider::AlibabaRealtimeMode;
 use base64::Engine;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thiserror::Error;
 use uuid::Uuid;
@@ -134,7 +134,21 @@ impl LiveTranslateRequestEncoder {
                 }
                 // LiveTranslate 3.8 fixes input to mono 16 kHz PCM;
                 // its audio.input schema documents only turn detection.
-                json!({"output_modalities": ["text"], "translation": translation})
+                // Server default silence_duration_ms is 2500 ms, which merges
+                // many sentences from one speaker into a single block.
+                json!({
+                    "output_modalities": ["text"],
+                    "audio": {
+                        "input": {
+                            "turn_detection": {
+                                "type": "speaker_detection",
+                                "threshold": 0.5,
+                                "silence_duration_ms": 800
+                            }
+                        }
+                    },
+                    "translation": translation
+                })
             }
             AlibabaRealtimeMode::Disabled => {
                 return Self::session_update(source_language, target_language, hotwords, event_id)
@@ -197,11 +211,14 @@ impl LiveTranslateRequestEncoder {
         event_id: Option<&str>,
     ) -> Result<Value, LiveTranslateProtocolError> {
         let audio = base64::engine::general_purpose::STANDARD.encode(pcm_data);
-        Ok(json!({
-            "event_id": event_id.unwrap_or(&next_event_id()),
-            "type": "input_audio_buffer.append",
-            "audio": audio
-        }))
+        let mut message = Map::new();
+        message.insert(
+            "event_id".into(),
+            Value::String(event_id.unwrap_or(&next_event_id()).to_owned()),
+        );
+        message.insert("type".into(), "input_audio_buffer.append".into());
+        message.insert("audio".into(), Value::String(audio));
+        Ok(Value::Object(message))
     }
 
     pub fn finish(event_id: Option<&str>) -> Result<Value, LiveTranslateProtocolError> {
@@ -1076,7 +1093,18 @@ mod tests {
         assert_eq!(session["output_modalities"], json!(["text"]));
         assert!(session.get("modalities").is_none());
         assert!(session.get("input_audio_transcription").is_none());
-        assert!(session.get("audio").is_none());
+        assert_eq!(
+            session["audio"],
+            json!({
+                "input": {
+                    "turn_detection": {
+                        "type": "speaker_detection",
+                        "threshold": 0.5,
+                        "silence_duration_ms": 800
+                    }
+                }
+            })
+        );
         assert_eq!(session["translation"]["language"], "zh");
     }
 

@@ -44,6 +44,53 @@ async function render(subtitles = initial, options: { streamingProvider?: boolea
 }
 function text(lane: "source" | "translation") { return host.querySelector(`[data-lane="${lane}"]`)!.textContent; }
 
+it.each([false, true])("shows the first unstamped draft in each lane immediately with streaming=%s", async streamingProvider => {
+  const empty: SubtitleSnapshot = {
+    source: { text: "", isFinal: false },
+    translation: { text: "", isFinal: false },
+    history: [],
+  };
+  await render(empty, { streamingProvider });
+  const firstSource = { ...empty, source: { text: "First draft", isFinal: false } };
+  await render(firstSource, { streamingProvider });
+  expect(text("source")).toBe("First draft");
+  expect(text("translation")).toBe("");
+
+  const firstPair = {
+    ...firstSource,
+    source: { ...firstSource.source, text: "Revised draft" },
+    translation: { text: "首段译文", isFinal: false },
+  };
+  await render(firstPair, { streamingProvider });
+  expect(text("source")).toBe("First draft");
+  expect(text("translation")).toBe("首段译文");
+
+  await render({ ...firstPair, translation: { text: "修订译文", isFinal: false } }, { streamingProvider });
+  expect(text("translation")).toBe("首段译文");
+  await act(async () => { await vi.advanceTimersByTimeAsync(streamingProvider ? 100 : 400); });
+  expect(text("translation")).toBe("修订译文");
+});
+
+it("keeps Gemini translation lane in translation and bilingual modes even when detectedLanguage matches targetLanguage", async () => {
+  const codeSwitching: SubtitleSnapshot = {
+    source: { text: "汉语普通话有四个主要声调。Mandarin has four main tones.", isFinal: false },
+    translation: { text: "普通话有四个主要声调。普通话有四个主要声调。", isFinal: false },
+    history: [],
+  };
+  const autoZhSettings: SettingsSnapshot = { ...settings, sourceLanguage: "auto", targetLanguage: "zh" };
+  await act(() => root.render(
+    <Tail subtitles={codeSwitching} streamingProvider={true} appearance={{ ...autoZhSettings, subtitleDisplayMode: "translation" }} />,
+  ));
+  expect(text("source")).toBe("");
+  expect(text("translation")).toContain("普通话有四个主要声调。");
+
+  await act(() => root.render(
+    <Tail subtitles={codeSwitching} streamingProvider={true} appearance={{ ...autoZhSettings, subtitleDisplayMode: "bilingual" }} />,
+  ));
+  expect(text("source")).toContain("Mandarin has four main tones.");
+  expect(text("translation")).toContain("普通话有四个主要声调。");
+});
+
 it("reuses formatting across fresh snapshots and unrelated status/appearance renders", async () => {
   await render();
   expect(formatGeminiTranscriptForDisplay).toHaveBeenCalledTimes(2);

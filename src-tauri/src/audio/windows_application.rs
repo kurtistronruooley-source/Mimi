@@ -1,6 +1,7 @@
 //! WASAPI process loopback. No playback rerouting, muting, or mix fallback.
 use super::applications::Process;
 use super::send_pipeline::{AudioIngress, AudioIngressError};
+use super::windows_capture_worker::SilenceTailPadder;
 use super::{
     AudioCaptureFormat, CaptureFailureSender, SystemAudioCaptureError, SystemAudioCaptureFailure,
 };
@@ -133,14 +134,30 @@ impl WindowsApplicationCapture {
                 if tx.send(Ok(())).is_err() {
                     return;
                 }
+                let mut silence_tail = SilenceTailPadder::default();
                 while !control.cancelled.load(Ordering::SeqCst) && !failure.has_reported() {
                     if !native.process.running() {
                         failure.report(SystemAudioCaptureFailure::ApplicationUnavailable);
                         break;
                     }
-                    if read_packets(&native.capture, &control, &ingress, &failure).is_err() {
+                    if read_packets(
+                        &native.capture,
+                        &control,
+                        &ingress,
+                        &failure,
+                        &mut silence_tail,
+                    )
+                    .is_err()
+                    {
                         failure.report(SystemAudioCaptureFailure::NativeStopped);
                         break;
+                    }
+                    if let Some(silence) =
+                        silence_tail.poll_silence_frame(format.sample_rate_hz, Instant::now())
+                    {
+                        if ingress.try_send_processed(silence).is_err() {
+                            silence_tail.cancel();
+                        }
                     }
                     std::thread::sleep(POLL);
                 }
@@ -355,6 +372,7 @@ fn read_packets(
     worker: &Worker,
     ingress: &AudioIngress,
     failure: &CaptureFailureSender,
+    silence_tail: &mut SilenceTailPadder,
 ) -> windows::core::Result<()> {
     // Limit work per poll as well as allocation; cancellation cannot wait for
     // an unbounded native packet drain when a driver floods the queue.
@@ -381,6 +399,7 @@ fn read_packets(
             if pcm.is_empty() || worker.cancelled.load(Ordering::SeqCst) {
                 continue;
             }
+            silence_tail.observe_pcm(&pcm, Instant::now());
             match ingress.try_send(pcm) {
                 Ok(()) => {}
                 Err(AudioIngressError::Closed) => break,

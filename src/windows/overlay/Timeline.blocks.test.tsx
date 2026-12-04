@@ -50,8 +50,8 @@ describe("sentence block presentation", () => {
   it("reserves a small fallback before layout and keeps the full text accessible", () => {
     const html = render([HISTORY, LIVE]);
     // Bilingual live budget: one recognized line, two translation lines.
-    expect(html).toContain("height:22px");
-    expect(html).toContain("height:48px");
+    expect(html).toContain("max-height:22px");
+    expect(html).toContain("max-height:48px");
     expect(html).toContain("overflow:hidden");
     expect(html).toContain('aria-label="Streamingsource"');
     expect(html).toContain('aria-label="流式译文"');
@@ -60,14 +60,14 @@ describe("sentence block presentation", () => {
   it("sizes the compact budget from the display mode", () => {
     // Translation-only keeps two translation lines and no recognized lane.
     const translationOnly = render([{ ...LIVE, source: null }], "translation");
-    expect(translationOnly).toContain("height:48px");
+    expect(translationOnly).toContain("max-height:48px");
     expect(translationOnly).not.toContain('aria-label="Streamingsource"');
 
     // Original-only, and bilingual before its translation arrives, keep two
     // recognized lines.
     for (const mode of ["original", "bilingual"] as const) {
       const html = render([{ ...LIVE, translation: null }], mode);
-      expect(html).toContain(mode === "bilingual" ? "height:44px" : "height:48px");
+      expect(html).toContain(mode === "bilingual" ? "max-height:44px" : "max-height:48px");
     }
   });
 

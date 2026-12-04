@@ -63,7 +63,9 @@ impl ScreenRect {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct NativeConfig {
     enabled: bool,
+    selection_enabled: bool,
     overlay: ScreenRect,
+    control_rect: ScreenRect,
     scale_milli: u32,
     control_hwnd: usize,
     speech_hwnd: usize,
@@ -169,8 +171,8 @@ fn runtime() -> Arc<Runtime> {
 /// Enable or disable the native observer.  This is called on Tauri's main
 /// thread, so all window geometry is read before the command crosses to the
 /// hook thread.
-pub fn sync(app: &AppHandle, enabled: bool) {
-    let config = build_config(app, enabled);
+pub fn sync(app: &AppHandle, enabled: bool, selection_enabled: bool) {
+    let config = build_config(app, enabled, selection_enabled);
     let rt = runtime();
     let _ = rt.command_tx.send(Command::Apply {
         app: app.clone(),
@@ -180,18 +182,29 @@ pub fn sync(app: &AppHandle, enabled: bool) {
 
 /// Refresh geometry after a native move/resize without changing enablement.
 pub fn refresh(app: &AppHandle) {
-    let enabled = RUNTIME
+    let (enabled, selection_enabled) = RUNTIME
         .get()
-        .and_then(|runtime| runtime.config.lock().ok().map(|config| config.enabled))
-        .unwrap_or(false);
+        .and_then(|runtime| {
+            runtime
+                .config
+                .lock()
+                .ok()
+                .map(|config| (config.enabled, config.selection_enabled))
+        })
+        .unwrap_or((false, false));
     if enabled {
-        sync(app, true);
+        sync(app, true, selection_enabled);
     }
 }
 
-fn build_config(app: &AppHandle, enabled: bool) -> NativeConfig {
+fn build_config(app: &AppHandle, enabled: bool, selection_enabled: bool) -> NativeConfig {
     let overlay = app
         .get_webview_window("overlay")
+        .and_then(|window| ScreenRect::from_tauri(&window))
+        .unwrap_or_default();
+    let control_rect = app
+        .get_webview_window("overlay-control")
+        .filter(|window| window.is_visible().unwrap_or(false))
         .and_then(|window| ScreenRect::from_tauri(&window))
         .unwrap_or_default();
     let scale_milli = app
@@ -207,7 +220,9 @@ fn build_config(app: &AppHandle, enabled: bool) -> NativeConfig {
     };
     NativeConfig {
         enabled,
+        selection_enabled,
         overlay,
+        control_rect,
         scale_milli,
         control_hwnd: hwnd("overlay-control"),
         speech_hwnd: hwnd("overlay-speech"),
@@ -240,7 +255,9 @@ fn run_hook_loop(runtime: Arc<Runtime>, command_rx: mpsc::Receiver<Command>) {
                     let changed = {
                         let mut current = runtime.config.lock().unwrap();
                         let changed = current.enabled != config.enabled
+                            || current.selection_enabled != config.selection_enabled
                             || current.overlay != config.overlay
+                            || current.control_rect != config.control_rect
                             || current.scale_milli != config.scale_milli
                             || current.control_hwnd != config.control_hwnd
                             || current.speech_hwnd != config.speech_hwnd;
@@ -324,6 +341,16 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: usize, lparam: isize) ->
                         || (info.pt.y - gesture.point.y).abs() > MOVE_SLOP
                     {
                         gesture.moved = true;
+                        if !gesture.long_press {
+                            gesture.long_press = true;
+                            enqueue(
+                                runtime,
+                                QueuedEvent::SelectionStart {
+                                    point: gesture.point,
+                                    generation: gesture.generation,
+                                },
+                            );
+                        }
                     }
                     if gesture.long_press {
                         enqueue(
@@ -384,7 +411,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: usize, lparam: isize) ->
             }
             1
         }
-        WM_LBUTTONDOWN => {
+        WM_LBUTTONDOWN if config.selection_enabled => {
             *runtime.pending.lock().unwrap() = Some(PendingGesture {
                 point: info.pt,
                 started: Instant::now(),
@@ -405,6 +432,9 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: usize, lparam: isize) ->
 }
 
 fn is_owned_surface(config: NativeConfig, point: POINT) -> bool {
+    if config.control_rect.contains(point) {
+        return true;
+    }
     let hit = unsafe { WindowFromPoint(point) } as usize;
     if hit == 0 {
         return false;

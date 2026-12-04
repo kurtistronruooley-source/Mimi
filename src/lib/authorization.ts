@@ -11,6 +11,7 @@ export type AuthorizationState = {
   update?: { version: string; sha256: string; bytes: number; required: boolean } | null;
   passwordStorageError?: boolean;
   realDemo?: boolean;
+  proxyStatus?: { state: "inactive" | "starting" | "connected" | "error"; delayMs: number | null; error: string | null } | null;
   messages: Record<string, string>;
   reasonMessage?: string | null;
 };
@@ -26,6 +27,8 @@ export const authorizationSavedPasswordStatus = () => isTauri ? invoke<SavedPass
 export const authorizationForgetPassword = () => invoke<void>("authorization_forget_password");
 export const authorizationTakeover = (confirm: boolean) => invoke<AuthorizationState>("authorization_takeover", { confirm });
 export const authorizationLogout = () => invoke<void>("authorization_logout");
+export const authorizationSwitchProxyNode = () =>
+  invoke<{ state: "inactive" | "starting" | "connected" | "error"; delayMs: number | null; error: string | null }>("authorization_switch_proxy_node");
 export const authorizationChangePassword = (password: string, newPassword: string) => invoke<void>("authorization_change_password", { password, newPassword });
 export type UpdateDownloadProgress = { downloaded: number; total: number; phase: "downloading" | "verifying" | "ready" };
 export const authorizationDownloadUpdate = (onProgress: (progress: UpdateDownloadProgress) => void) => {

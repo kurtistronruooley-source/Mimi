@@ -4,6 +4,7 @@ import { AudioInputIndicator } from "../../components/AudioInputIndicator";
 import { RecordingIndicator } from "../../components/RecordingIndicator";
 import { audioInputLabel } from "../../lib/audioInput";
 import { effectiveUiLanguage, I18N } from "../../lib/i18n";
+import { isTauri, overlayMoveStart } from "../../lib/ipc";
 import { recordingStatusLabel } from "../../lib/recordingStatus";
 import { diagnosticPlatform } from "../../lib/connectionDiagnostics";
 import {
@@ -17,7 +18,6 @@ import { useResolvedMotion } from "../overlay/animation";
 import type { LanguageStatus } from "../overlay/overlayModel";
 import { capsuleLabels } from "./capsuleLabels";
 import { OverlayTitle } from "../overlay/OverlayTitle";
-import { ClassroomButton } from "../classroom/ClassroomButton";
 
 interface LanguageStatusCapsuleProps {
   phase: OverlayActivityPhaseKind;
@@ -89,9 +89,16 @@ export function LanguageStatusCapsule({
       const classroom = rowRef.current?.querySelector<HTMLElement>("[data-classroom-button]");
       const root = capsule.closest(".overlay-control-root, .overlay-control-embedded") ?? rowRef.current?.parentElement;
       const immersiveActions = root?.querySelector<HTMLElement>(".immersive-action-strip");
-      const width = Math.ceil(capsule.getBoundingClientRect().width + (title ? 8 + title.scrollWidth : 0)
-        + (classroom ? 8 + classroom.getBoundingClientRect().width : 0)
-        + (immersiveActions ? 8 + immersiveActions.getBoundingClientRect().width : 0));
+      const capsuleWidth = Math.max(capsule.getBoundingClientRect().width, capsule.scrollWidth, capsule.offsetWidth);
+      const classroomWidth = classroom
+        ? Math.max(classroom.getBoundingClientRect().width, classroom.scrollWidth, classroom.offsetWidth)
+        : 0;
+      const immersiveWidth = immersiveActions
+        ? Math.max(immersiveActions.getBoundingClientRect().width, immersiveActions.scrollWidth, immersiveActions.offsetWidth)
+        : 0;
+      const width = Math.ceil(capsuleWidth + (title ? 8 + title.scrollWidth : 0)
+        + (classroom ? 8 + classroomWidth : 0)
+        + (immersiveActions ? 8 + immersiveWidth : 0));
       const pixelRatio = windowsResize ? window.devicePixelRatio : 1;
       if (width <= 0 || (width === lastWidth && pixelRatio === lastPixelRatio)) return;
       lastWidth = width;
@@ -145,6 +152,31 @@ export function LanguageStatusCapsule({
     </button>
   );
   return showBrand && !expanded
-    ? <div ref={rowRef} className="overlay-control-brand-row">{button}<ClassroomButton /><OverlayTitle /></div>
+    ? (
+      <div
+        ref={rowRef}
+        className="overlay-control-brand-row"
+        style={!settings.isOverlayLocked ? { cursor: "grab" } : undefined}
+        onMouseDown={(event) => {
+          if (event.button !== 0 || settings.isOverlayLocked) return;
+          if (
+            event.target instanceof Element &&
+            event.target.closest("button, a, input, select, [role='button']")
+          ) {
+            return;
+          }
+          event.preventDefault();
+          if (isTauri) {
+            void overlayMoveStart().catch(() => {});
+          }
+        }}
+      >
+        {button}
+        <OverlayTitle
+          prominent={!settings.subtitleBlendsWithBackground}
+          showQuota={settings.subtitleBlendsWithBackground}
+        />
+      </div>
+    )
     : button;
 }

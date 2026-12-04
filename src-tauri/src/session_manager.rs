@@ -1083,6 +1083,68 @@ where
     Ok(())
 }
 
+/// Retired capture and transport are independent once PCM ingress is sealed.
+async fn release_retired_sources<Capture, CaptureDone, Disconnect, DisconnectDone>(
+    stop_capture: Capture,
+    disconnect: Disconnect,
+) where
+    Capture: Fn(AudioSource) -> CaptureDone,
+    CaptureDone: Future<Output = ()>,
+    Disconnect: Fn(AudioSource) -> DisconnectDone,
+    DisconnectDone: Future<Output = ()>,
+{
+    tokio::join!(
+        stop_capture(AudioSource::System),
+        stop_capture(AudioSource::Microphone),
+        disconnect(AudioSource::System),
+        disconnect(AudioSource::Microphone),
+    );
+}
+
+#[derive(Default)]
+enum StateBroadcastStatus {
+    #[default]
+    Idle,
+    Publishing,
+    Pending,
+}
+
+#[derive(Default)]
+struct StateBroadcasts(Mutex<StateBroadcastStatus>);
+
+impl StateBroadcasts {
+    /// Returns true when the caller should spawn the publisher immediately.
+    fn request(&self) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if matches!(*state, StateBroadcastStatus::Idle) {
+            *state = StateBroadcastStatus::Publishing;
+            return true;
+        }
+        *state = StateBroadcastStatus::Pending;
+        false
+    }
+
+    async fn drain<Publish, Published>(&self, publish: Publish)
+    where
+        Publish: Fn() -> Published,
+        Published: Future<Output = ()>,
+    {
+        // Requests queued before this task was polled are part of its first
+        // snapshot. Changes while it publishes stay pending for the next one.
+        *self.0.lock().unwrap() = StateBroadcastStatus::Publishing;
+        loop {
+            publish().await;
+            tokio::time::sleep(mimi_runtime::core::health::SNAPSHOT_PUBLISH_INTERVAL).await;
+            let mut state = self.0.lock().unwrap();
+            if !matches!(*state, StateBroadcastStatus::Pending) {
+                *state = StateBroadcastStatus::Idle;
+                return;
+            }
+            *state = StateBroadcastStatus::Publishing;
+        }
+    }
+}
+
 /// A source owns every transport, capture, revision and timer it can mutate.
 /// Lifecycle generations are shared so either lane failing tears down both.
 #[derive(Clone)]
@@ -1127,6 +1189,7 @@ type EchoPipelineSlot = Arc<Mutex<Option<(u64, Arc<EchoPipeline>)>>>;
 pub struct SessionManager {
     pub authorization: Arc<crate::authorization::Authorization>,
     pub speech: Arc<crate::speech::Speech>,
+    pub local_proxy: Arc<crate::local_proxy::LocalProxyManager>,
     silence_stop: Arc<Mutex<mimi_runtime::core::silence_stop::SilenceStop>>,
     app: AppHandle,
     lanes: [RuntimeLane; 2],
@@ -1160,12 +1223,7 @@ pub struct SessionManager {
     is_paused: Arc<AtomicBool>,
     is_recovering: Arc<AtomicBool>,
     is_overlay_collapsed: Arc<AtomicBool>,
-    /// Set whenever a session-state broadcast is requested; the single
-    /// scheduled publisher clears it after each publish and keeps looping
-    /// until no newer request has arrived.
-    publish_dirty: Arc<AtomicBool>,
-    /// Serializes publisher scheduling: exactly one task owns this lock.
-    publish_lock: Arc<TokioMutex<()>>,
+    state_broadcasts: Arc<StateBroadcasts>,
     health_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     health_task_id: Arc<AtomicU64>,
     recovery_task: Arc<Mutex<Option<JoinHandle<()>>>>,
@@ -1265,6 +1323,67 @@ impl SessionManager {
             }
         });
     }
+
+    pub fn start_audio_level_emitter(self: &Arc<Self>) {
+        #[derive(Clone, Copy, serde::Serialize)]
+        struct AudioLevelsEvent {
+            system: f32,
+            microphone: f32,
+        }
+
+        let weak = Arc::downgrade(self);
+        tauri::async_runtime::spawn(async move {
+            let mut last_nonzero = false;
+            loop {
+                let Some(this) = weak.upgrade() else {
+                    return;
+                };
+                let active = this.has_active_session() && !this.is_paused();
+                if !active {
+                    if last_nonzero {
+                        let _ = this.app.emit_to(
+                            "overlay",
+                            "audio-levels",
+                            AudioLevelsEvent {
+                                system: 0.0,
+                                microphone: 0.0,
+                            },
+                        );
+                        last_nonzero = false;
+                    }
+                    drop(this);
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    continue;
+                }
+
+                let system = this
+                    .lane(AudioSource::System)
+                    .audio_pipeline
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map_or(0.0, |p| p.take_audio_level());
+                let microphone = this
+                    .lane(AudioSource::Microphone)
+                    .audio_pipeline
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map_or(0.0, |p| p.take_audio_level());
+                let nonzero = system > 0.0 || microphone > 0.0;
+                if nonzero || last_nonzero {
+                    let _ = this.app.emit_to(
+                        "overlay",
+                        "audio-levels",
+                        AudioLevelsEvent { system, microphone },
+                    );
+                    last_nonzero = nonzero;
+                }
+                drop(this);
+                tokio::time::sleep(Duration::from_millis(65)).await;
+            }
+        });
+    }
     pub fn authorization_usage(&self) -> (bool, &'static str) {
         let translating = self.has_active_session() && !self.is_paused.load(Ordering::SeqCst);
         let sources = if !translating {
@@ -1307,6 +1426,10 @@ impl SessionManager {
             lanes: [RuntimeLane::new(&app), RuntimeLane::new(&app)],
             echo_pipeline: Default::default(),
             speech: crate::speech::Speech::new(app.clone(), settings.is_ui_test()),
+            local_proxy: Arc::new(crate::local_proxy::LocalProxyManager::new(
+                &app,
+                settings.is_ui_test(),
+            )),
             classroom: crate::classroom::Classroom::new(app.clone(), settings.is_ui_test()),
             silence_stop: Default::default(),
             audio_attempt: Default::default(),
@@ -1334,8 +1457,7 @@ impl SessionManager {
             is_paused: Arc::new(AtomicBool::new(false)),
             is_recovering: Arc::new(AtomicBool::new(false)),
             is_overlay_collapsed: Arc::new(AtomicBool::new(false)),
-            publish_dirty: Arc::new(AtomicBool::new(false)),
-            publish_lock: Arc::new(TokioMutex::new(())),
+            state_broadcasts: Arc::default(),
             health_task: Arc::new(Mutex::new(None)),
             health_task_id: Arc::new(AtomicU64::new(NO_GENERATION)),
             recovery_task: Arc::new(Mutex::new(None)),
@@ -2079,12 +2201,48 @@ impl SessionManager {
             configuration.effective_translation_mode()
         );
 
-        self.set_active_settings(request_generation, Some(configuration));
+        self.set_active_settings(request_generation, Some(configuration.clone()));
         // All shared state is now generation-tagged. Do not hold the
         // lifecycle gate across socket setup or capture authorization: stop
         // must be able to invalidate this generation immediately.
         drop(lifecycle);
-        self.establish_session(request_generation).await
+        match self.establish_session(request_generation).await {
+            Ok(()) => Ok(()),
+            Err(error)
+                if error != SESSION_START_CANCELLED
+                    && !session_error_requires_user_action(&error)
+                    && !self.is_paused() =>
+            {
+                let failure_epoch = request_generation.wrapping_add(1).max(1);
+                let should_recover = {
+                    let _lifecycle = Arc::clone(&self.lifecycle_lock).lock_owned().await;
+                    if self.lifecycle_sequence.load(Ordering::SeqCst) == failure_epoch
+                        && self.active_generation.load(Ordering::SeqCst) == NO_GENERATION
+                    {
+                        self.set_active_settings(request_generation, Some(configuration));
+                        self.controller.lock().unwrap().begin_connecting();
+                        self.publish_state();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_recover {
+                    pipeline_log!(
+                        "session initial start failed transiently; queueing auto recovery"
+                    );
+                    self.queue_recovery_with_delay(
+                        request_generation,
+                        error,
+                        Duration::from_millis(500),
+                    )
+                    .await;
+                    return Ok(());
+                }
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn establish_session(self: &Arc<Self>, generation: u64) -> Result<(), String> {
@@ -2203,7 +2361,21 @@ impl SessionManager {
                 .map(|&source| {
                     self.settings
                         .configuration_for_audio_source(configuration.clone(), source)
-                        .map(|configuration| (source, configuration))
+                        .map(|mut configuration| {
+                            if configuration.provider == ProviderKind::GoogleGeminiLive
+                                && configuration.network_proxy.mode
+                                    != crate::core::network_proxy::ProxyMode::Custom
+                            {
+                                if let Some(url) = self.local_proxy.url() {
+                                    configuration.network_proxy =
+                                        crate::core::network_proxy::ProxyConfig {
+                                            mode: crate::core::network_proxy::ProxyMode::Custom,
+                                            url: Some(url),
+                                        };
+                                }
+                            }
+                            (source, configuration)
+                        })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             if *self.active_audio_input.lock().unwrap() == AudioInput::Both {
@@ -3257,7 +3429,57 @@ impl SessionManager {
             },
         );
         self.publish_settings();
-        if self.is_paused() || status != SessionStatus::Listening {
+        if self.is_paused()
+            || status != SessionStatus::Listening
+            || !self.sources().contains(&AudioSource::System)
+        {
+            return Ok(());
+        }
+        drop(lifecycle);
+        self.try_reconnect_if_current(switch_epoch).await
+    }
+
+    pub async fn switch_microphone_target_language(
+        self: &Arc<Self>,
+        target: crate::core::models::TargetLanguage,
+    ) -> Result<(), String> {
+        let switch_epoch = self.lifecycle_sequence.load(Ordering::SeqCst);
+        let lifecycle = self.settings_mutation_guard(false).await?;
+        let status = self.controller.lock().unwrap().state.status.clone();
+        if !self.is_lifecycle_request_current(switch_epoch)
+            || !pipeline_settings_mutation_is_allowed(
+                &status,
+                self.lifecycle_operations.load(Ordering::SeqCst),
+            )
+        {
+            return Err("target_switch_busy".into());
+        }
+        let profile = self
+            .settings
+            .active_profile()
+            .map_err(|_| "target_switch_profile")?;
+        let prefs = self.settings.preferences();
+        if !profile
+            .capabilities(target)
+            .for_source(prefs.source_language)
+            .target_languages
+            .contains(&target)
+        {
+            return Err("target_switch_unsupported".into());
+        }
+        if prefs.microphone_target_language == target {
+            return Ok(());
+        }
+        self.settings
+            .save_preferences_for_active_profile(|prefs| {
+                prefs.microphone_target_language = target;
+            })
+            .map_err(|_| "target_switch_save_failed")?;
+        self.publish_settings();
+        if self.is_paused()
+            || status != SessionStatus::Listening
+            || !self.sources().contains(&AudioSource::Microphone)
+        {
             return Ok(());
         }
         drop(lifecycle);
@@ -4138,9 +4360,13 @@ impl SessionManager {
         let task_id = self.next_background_task_id();
         let self_arc = self.clone();
         let task = tokio::spawn(async move {
+            let mut consecutive_gemini_timeouts: u8 = 0;
             loop {
                 tokio::time::sleep(HEALTH_CHECK_INTERVAL).await;
-                if !self_arc.check_connection_health(generation, task_id).await {
+                if !self_arc
+                    .check_connection_health(generation, task_id, &mut consecutive_gemini_timeouts)
+                    .await
+                {
                     return;
                 }
             }
@@ -4158,7 +4384,12 @@ impl SessionManager {
         }
     }
 
-    async fn check_connection_health(self: &Arc<Self>, generation: u64, task_id: u64) -> bool {
+    async fn check_connection_health(
+        self: &Arc<Self>,
+        generation: u64,
+        task_id: u64,
+        consecutive_gemini_timeouts: &mut u8,
+    ) -> bool {
         if self.is_paused()
             || self.is_recovering.load(Ordering::SeqCst)
             || !self.is_generation_current(generation)
@@ -4181,6 +4412,7 @@ impl SessionManager {
             };
             match probe_connection_health(&client).await {
                 Ok(elapsed) => {
+                    *consecutive_gemini_timeouts = 0;
                     let elapsed_ms = elapsed.as_millis().min(u64::MAX as u128) as u64;
                     {
                         // Pair the validity check and write with health-task
@@ -4207,6 +4439,32 @@ impl SessionManager {
                         || self.health_task_id.load(Ordering::SeqCst) != task_id
                     {
                         return false;
+                    }
+                    if matches!(client, TranslationClient::GeminiLive(_))
+                        && matches!(
+                            error,
+                            ConnectError::Gemini(
+                                mimi_runtime::clients::gemini_live_client::GeminiLiveClientError::HealthCheckTimedOut
+                            )
+                        )
+                    {
+                        if client.recent_server_activity_within(HEALTH_CHECK_INTERVAL) {
+                            *consecutive_gemini_timeouts = 0;
+                            pipeline_log!(
+                                "connection health ping timed out while gemini stream active; keeping session"
+                            );
+                            completed_sources += 1;
+                            continue;
+                        }
+                        *consecutive_gemini_timeouts =
+                            consecutive_gemini_timeouts.saturating_add(1);
+                        if *consecutive_gemini_timeouts < 2 {
+                            pipeline_log!(
+                                "connection health transient gemini timeout count={}; retrying before recovery",
+                                *consecutive_gemini_timeouts
+                            );
+                            return true;
+                        }
                     }
                     pipeline_log!(
                         "connection health failed label={}",
@@ -4334,6 +4592,9 @@ impl SessionManager {
         .await;
 
         let mut terminal_failure = None;
+        if self.local_proxy.needs_failover() {
+            self.maybe_switch_proxy_node_on_recovery_failure().await;
+        }
         while let Some(retry) = schedule.next_attempt() {
             let attempt = retry.index;
             let delay = retry.delay;
@@ -4420,6 +4681,7 @@ impl SessionManager {
                 terminal_failure = Some(error);
                 break;
             }
+            self.maybe_switch_proxy_node_on_recovery_failure().await;
         }
 
         let _lifecycle = Arc::clone(&self.lifecycle_lock).lock_owned().await;
@@ -4442,6 +4704,36 @@ impl SessionManager {
         clear_recovery_atoms(&self.is_recovering, &self.recovery_retry_generation);
         self.controller.lock().unwrap().did_fail(failure_message);
         self.publish_state();
+    }
+
+    async fn maybe_switch_proxy_node_on_recovery_failure(self: &Arc<Self>) {
+        if !self.is_recovering.load(Ordering::SeqCst) {
+            return;
+        }
+        let uses_builtin_proxy = {
+            let settings = self.active_settings.lock().unwrap();
+            settings.as_ref().is_some_and(|configuration| {
+                configuration.provider == ProviderKind::GoogleGeminiLive
+                    && configuration.network_proxy.mode
+                        != crate::core::network_proxy::ProxyMode::Custom
+            })
+        };
+        if !uses_builtin_proxy {
+            return;
+        }
+        let local_proxy = Arc::clone(&self.local_proxy);
+        let applied_pending = tauri::async_runtime::spawn_blocking(move || {
+            local_proxy.apply_pending_if_any()
+        })
+        .await
+        .unwrap_or(false);
+        if applied_pending {
+            pipeline_log!("session recovery applied deferred built-in proxy bundle");
+            return;
+        }
+        if self.authorization.try_auto_switch_proxy_node(self).await {
+            pipeline_log!("session recovery rotated built-in proxy node");
+        }
     }
 
     async fn cancel_recovery(&self) {
@@ -4961,16 +5253,18 @@ impl SessionManager {
                 pipeline.stop();
             }
         }
-        tokio::join!(
-            self.stop_capture_for_generation(AudioSource::System, generation),
-            self.stop_capture_for_generation(AudioSource::Microphone, generation),
-        );
-        for source in [AudioSource::System, AudioSource::Microphone] {
-            if let Some(client) = self.take_client_for_generation(source, generation) {
-                self.remember_mt_request_budget(source, generation, &client)
-                    .await;
-                let _ = tokio::time::timeout(DISCONNECT_TIMEOUT, client.disconnect()).await;
-            }
+        release_retired_sources(
+            |source| self.stop_capture_for_generation(source, generation),
+            |source| self.disconnect_retired_client(source, generation),
+        )
+        .await;
+    }
+
+    async fn disconnect_retired_client(&self, source: AudioSource, generation: u64) {
+        if let Some(client) = self.take_client_for_generation(source, generation) {
+            self.remember_mt_request_budget(source, generation, &client)
+                .await;
+            let _ = tokio::time::timeout(DISCONNECT_TIMEOUT, client.disconnect()).await;
         }
     }
 
@@ -5122,31 +5416,14 @@ impl SessionManager {
             .lock()
             .unwrap()
             .observe_status(status, milliseconds(self.diagnostic_epoch, Instant::now()));
-        self.publish_dirty.store(true, Ordering::SeqCst);
-        let Ok(guard) = Arc::clone(&self.publish_lock).try_lock_owned() else {
+        if !self.state_broadcasts.request() {
             return;
-        };
+        }
         let this = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
-            let guard = guard;
-            // The first caller's dirty bit is represented by this task itself;
-            // clear it before waiting so the first publish below is not
-            // followed by a duplicate one.
-            this.publish_dirty.store(false, Ordering::SeqCst);
-            loop {
-                tokio::time::sleep(mimi_runtime::core::health::SNAPSHOT_PUBLISH_INTERVAL).await;
-                this.publish_state_now().await;
-                if !this.publish_dirty.swap(false, Ordering::SeqCst) {
-                    // Release the scheduling lock first, then check for a
-                    // caller that set the dirty bit while the lock was still
-                    // held (that caller could not schedule its own task).
-                    drop(guard);
-                    if this.publish_dirty.load(Ordering::SeqCst) {
-                        this.publish_state_now().await;
-                    }
-                    return;
-                }
-            }
+            this.state_broadcasts
+                .drain(|| this.publish_state_now())
+                .await;
         });
     }
 
@@ -5166,6 +5443,7 @@ impl SessionManager {
             preferences.overlay_locked,
             preferences.subtitle_blends_with_background,
             preferences.immersive_speech_only,
+            preferences.selection_speech_mode,
         );
         #[cfg(any(test, feature = "development-debugger"))]
         let debug_snapshot_id = event.debug_snapshot_id;

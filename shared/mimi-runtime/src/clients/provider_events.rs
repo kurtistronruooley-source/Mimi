@@ -7,7 +7,8 @@
 
 use crate::core::models::UtteranceRole;
 use crate::core::protocols::live_translate::LiveTranslateServerEvent;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::core::simplified_chinese::SimplifiedChinesePolicy;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, watch};
 
@@ -123,6 +124,7 @@ struct SenderInner {
     sequence: AtomicU64,
     failed: AtomicBool,
     content_revision: Arc<AtomicU64>,
+    simplified_chinese: AtomicU8,
 }
 
 #[derive(Clone)]
@@ -188,6 +190,7 @@ fn provider_event_channel_with_capacity(
                 sequence: AtomicU64::new(0),
                 failed: AtomicBool::new(false),
                 content_revision: Arc::clone(&content_revision),
+                simplified_chinese: AtomicU8::new(SimplifiedChinesePolicy::DISABLED.to_u8()),
             }),
         },
         ProviderEventReceiver {
@@ -309,6 +312,12 @@ impl ProviderEventSender {
     ) {
     }
 
+    pub fn set_simplified_chinese_policy(&self, policy: SimplifiedChinesePolicy) {
+        self.inner
+            .simplified_chinese
+            .store(policy.to_u8(), Ordering::Release);
+    }
+
     pub fn content_revision(&self) -> u64 {
         self.inner.content_revision.load(Ordering::SeqCst)
     }
@@ -370,11 +379,14 @@ impl ProviderEventSender {
 
     fn send_if_with_source_order(
         &self,
-        event: LiveTranslateServerEvent,
+        mut event: LiveTranslateServerEvent,
         source_ordinal: Option<u64>,
         starts_translation: bool,
         is_current: impl FnOnce() -> bool,
     ) -> Result<(), ProviderEventSendError> {
+        let simplified_policy =
+            SimplifiedChinesePolicy::from_u8(self.inner.simplified_chinese.load(Ordering::Acquire));
+        simplified_policy.normalize_event(&mut event);
         // Sequence allocation and lane publication are one tiny synchronous
         // critical section. Provider timers and socket tasks can publish from
         // different Tokio workers; without serialization, sequence 2 could

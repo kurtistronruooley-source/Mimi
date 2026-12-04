@@ -106,3 +106,57 @@ test("real HTTP contracts: CSRF, per-account legacy gate, login/heartbeat/logout
     assert.equal((await app.inject({method:'POST',url:'/api/v1/admin/accounts/s/billing',headers:{...admin,'x-csrf-token':'bad'},payload:change})).statusCode,403);
   } finally {await app.close();db.close();}
 });
+
+test("current cycle rate editing and total-hours cap auto-stop & recovery", async () => {
+  const { db, time, configure, record } = fixture(); let now = time;
+  const password = secret(), hash = await hashPassword(password);
+  db.prepare("UPDATE accounts SET password_hash=? WHERE id='s'").run(hash);
+  const pool = new KeyPool(db, randomBytes(32));
+  pool.save({ name: "fixture", apiKey: "sk-" + secret(), workspaceId: "ws-fixture", capacity: 5 }, time);
+  const app = await createApp({ db, keyPool: pool, origin: "https://test.invalid", now: () => now });
+  const qmeter = randomUUID(), meter = randomUUID();
+  const body = (slices: { seq: number; start: number; end: number }[] = []) => ({
+    username: "student", password, version: "1.3.8",
+    quotaReport: { meterId: qmeter, days: [{ day: quotaDay(now), usedMs: 0 }] },
+    billingReport: { protocol: 1, meterId: meter, slices },
+  });
+  const post = (url: string, payload: unknown, token?: string) =>
+    app.inject({ method: "POST", url: "/api/v1/" + url, payload, headers: token ? { authorization: `Bearer ${token}` } : {} });
+  try {
+    // 1. Start capped billing cycle with 1 hour (60 min) limit and ¥2.00/h.
+    configure(time, { rateCents: 200, limitMinutes: 60, name: "60分测试包" });
+    record(meter, [{ seq: 1, start: time, end: time + 1_800_000 }], time + 1_800_000);
+    let view = billingAdmin(db, "s");
+    assert.equal(view.cycles[0].rateCents, 200);
+    assert.equal(view.cycles[0].amountCents, 100);
+    assert.equal(view.cycles[0].limitMinutes, 60);
+    assert.equal(view.cycles[0].remainingMs, 1_800_000);
+
+    // 2. Edit current cycle unit price directly to ¥4.00/h without resetting cycle.
+    configure(time + 1_800_001, { rateCents: 300, currentRateCents: 400, limitMinutes: 60 });
+    view = billingAdmin(db, "s");
+    assert.equal(view.cycles.length, 1);
+    assert.equal(view.cycles[0].rateCents, 400);
+    assert.equal(view.cycles[0].amountCents, 200);
+    assert.equal(view.nextRateCents, 300);
+
+    // 3. Log in and push usage over 60 minutes via heartbeat -> auto-disabled immediately.
+    now = time + 1_800_002;
+    const login = await post("login", body());
+    assert.equal(login.statusCode, 200);
+    const token = login.json().token;
+    now = time + 3_600_002;
+    const hit = await post("heartbeat", { ...body([{ seq: 2, start: time + 1_800_002, end: now }]), audioSources: "system", translating: true }, token);
+    assert.equal(hit.statusCode, 403);
+    assert.equal(hit.json().code, "account_disabled");
+    assert.equal((db.prepare("SELECT disabled FROM accounts WHERE id='s'").get() as { disabled: number }).disabled, 1);
+    assert.equal(billingAdmin(db, "s").capStopped, true);
+
+    // 4. Raising limit to 2 hours (120 min) automatically re-enables the cap-stopped account.
+    configure(now + 1000, { rateCents: 300, currentRateCents: 400, limitMinutes: 120 });
+    assert.equal((db.prepare("SELECT disabled FROM accounts WHERE id='s'").get() as { disabled: number }).disabled, 0);
+    assert.equal(billingAdmin(db, "s").capStopped, false);
+    const relogin = await post("login", body());
+    assert.equal(relogin.statusCode, 200);
+  } finally { await app.close(); db.close(); }
+});

@@ -1,5 +1,5 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ComponentType } from "react";
 import { effectiveUiLanguage, I18N, subscribeUiLanguage } from "./lib/i18n";
 import { APP_NAME } from "./lib/appBrand";
 import { appUiTestFrontendReady, isTauri } from "./lib/ipc";
@@ -36,7 +36,9 @@ type WindowLabel = "overlay" | "overlay-control" | "overlay-speech" | "settings"
  * Tauri a `?window=` query parameter selects the preview (defaults to
  * "settings").
  */
-export default function App() {
+type SettingsViewComponent = ComponentType<{ managed?: boolean }>;
+
+export default function App({ settingsView: PreloadedSettingsView }: { settingsView?: SettingsViewComponent }) {
   const uiLanguage = useSyncExternalStore(subscribeUiLanguage, effectiveUiLanguage);
   const [label] = useState<WindowLabel>(resolveInitialLabel);
   const init = useStore((state) => state.init);
@@ -57,16 +59,16 @@ export default function App() {
 
   if (label === "overlay-speech") return <Suspense fallback={null}><SpeechButtonLayer /></Suspense>;
   if (label === "classroom") return <AuthorizationBoundary settings={false}><Suspense fallback={null}><ClassroomWindow /></Suspense></AuthorizationBoundary>;
-  return <AuthorizationBoundary settings={label === "settings"}><AppContent label={label} /></AuthorizationBoundary>;
+  return <AuthorizationBoundary settings={label === "settings"}><AppContent label={label} settingsView={PreloadedSettingsView} /></AuthorizationBoundary>;
 }
 
-function AppContent({ label }: { label: WindowLabel }) {
+function AppContent({ label, settingsView: PreloadedSettingsView }: { label: WindowLabel; settingsView?: SettingsViewComponent }) {
   const authorization = useAuthorization();
   const managed = !authorization?.realDemo;
   let windowContent;
   if (label === "overlay") windowContent = <OverlayWindow />;
   else if (label === "overlay-control") windowContent = <OverlayControlWindow />;
-  else windowContent = <SettingsView managed={managed} />;
+  else windowContent = PreloadedSettingsView ? <PreloadedSettingsView managed={managed} /> : <SettingsView managed={managed} />;
   return <Suspense fallback={null}>
     {windowContent}
     <FrontendReadySignal label={label} />

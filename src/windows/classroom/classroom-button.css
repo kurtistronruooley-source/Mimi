@@ -1,3 +1,5 @@
 .classroom-summary-button { display: inline-flex; align-items: center; gap: 5px; flex: 0 0 auto; height: 30px; border-radius: 8px; border: 1px solid #b3c8de80; background: #19232ff2; padding: 0 9px; color: #f0f6ff; font: 600 12px var(--mimi-ui-font); cursor: pointer; white-space: nowrap; pointer-events: auto; }
+.classroom-summary-button--compact { height: 24px; border-radius: 7px; padding: 0 10px; gap: 5px; font-size: 13px; font-weight: 700; line-height: 1; }
+.classroom-summary-button--compact svg { width: 14px; height: 14px; }
 .classroom-summary-button:hover { background: #304257; }
 .classroom-summary-button:focus-visible { outline: 2px solid #c9ddf5; outline-offset: 1px; }
