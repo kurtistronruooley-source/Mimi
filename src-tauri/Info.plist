@@ -3,14 +3,14 @@
 <plist version="1.0">
 <dict>
   <key>CFBundleName</key>
-  <string>Mimi</string>
+  <string>Teacher Cui同声传译助手</string>
   <key>CFBundleDisplayName</key>
-  <string>Mimi</string>
+  <string>Teacher Cui同声传译助手</string>
   <key>NSScreenCaptureUsageDescription</key>
-  <string>Mimi uses Screen &amp; System Audio Recording access for selected-application audio and system audio on older macOS versions. It never records the screen.</string>
+  <string>Teacher Cui同声传译助手 uses Screen &amp; System Audio Recording access for selected-application audio and system audio on older macOS versions. It never records the screen.</string>
   <key>NSAudioCaptureUsageDescription</key>
-  <string>Mimi captures system audio to create live subtitles. Audio is saved locally only when you enable audio recording.</string>
+  <string>Teacher Cui同声传译助手 captures system audio to create live subtitles. Audio is saved locally only when you enable audio recording.</string>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Mimi uses your microphone for live subtitles only when you select Microphone as the audio input and start subtitles.</string>
+  <string>Teacher Cui同声传译助手 uses your microphone for live subtitles only when you select Microphone as the audio input and start subtitles.</string>
 </dict>
 </plist>

@@ -55,6 +55,34 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Import macOS signing certificate
+        shell: bash
+        env:
+          MACOS_SIGNING_CERT_P12_BASE64: ${{ secrets.MACOS_SIGNING_CERT_P12_BASE64 }}
+          MACOS_SIGNING_CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$MACOS_SIGNING_CERT_P12_BASE64"
+          test -n "$MACOS_SIGNING_CERT_PASSWORD"
+          KEYCHAIN_PATH="$RUNNER_TEMP/teacher-cui-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          P12_PATH="$RUNNER_TEMP/teacher-cui-codesign.p12"
+          printf '%s' "$MACOS_SIGNING_CERT_P12_BASE64" | base64 --decode > "$P12_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$P12_PATH" -P "$MACOS_SIGNING_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+
+          IDENTITY="$(security find-identity -p codesigning "$KEYCHAIN_PATH" | sed -n 's/^[[:space:]]*[0-9][0-9]*) \([0-9A-Fa-f]\{40\}\) ".*"$/\1/p' | head -n 1)"
+          test -n "$IDENTITY"
+          echo "APPLE_SIGNING_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+          echo "SIGNING_KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+          echo "SIGNING_P12_PATH=$P12_PATH" >> "$GITHUB_ENV"
+          echo "Imported signing identity: $IDENTITY"
+
       - name: Download macOS mihomo sidecar
         shell: bash
         run: |
@@ -65,6 +93,8 @@ jobs:
             "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/${{ matrix.mihomo_asset }}" \
             | gunzip -c > "$dest"
           chmod 755 "$dest"
+          codesign --force --options runtime --sign "$APPLE_SIGNING_IDENTITY" "$dest"
+          codesign --verify --strict --verbose=2 "$dest"
           file "$dest"
           "$dest" -v || true
 
@@ -73,20 +103,20 @@ jobs:
           cargo test --manifest-path shared/mimi-runtime/Cargo.toml simplified_chinese
           cargo test --manifest-path shared/mimi-runtime/Cargo.toml gemini_live
 
-      - name: Build unsigned DMG
+      - name: Build signed DMG
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/macos-teacher-cui-1.3.0/target-${{ matrix.arch }}
           MACOSX_DEPLOYMENT_TARGET: '13.0'
+          APPLE_SIGNING_IDENTITY: ${{ env.APPLE_SIGNING_IDENTITY }}
         run: >-
           npx tauri build
           --target ${{ matrix.target }}
           --bundles app,dmg
-          --no-sign
           --ci
           --config src-tauri/tauri.conf.json
           --config macos-teacher-cui-1.3.0/tauri.macos.conf.json
 
-      - name: Collect installer and checksum
+      - name: Verify signature and collect installer
         shell: bash
         run: |
           set -euo pipefail
@@ -97,13 +127,25 @@ jobs:
           app="$(find "macos-teacher-cui-1.3.0/target-${{ matrix.arch }}" -type d -name '*.app' -print -quit)"
           test -n "$dmg" && test -n "$app"
           test -x "$app/Contents/MacOS/mihomo"
-          cp "$dmg" "$out/TeacherCui-Translate_${version}_${{ matrix.arch }}.dmg"
-          ditto -c -k --sequesterRsrc --keepParent "$app" "$out/TeacherCui-Translate_${version}_${{ matrix.arch }}.app.zip"
-          shasum -a 256 "$out"/* > "$out/SHA256SUMS.txt"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -dv --verbose=4 "$app" 2>&1 | tee "$out/codesign-info.txt"
+          codesign -d --entitlements :- "$app" 2>&1 | tee "$out/entitlements-info.txt"
+          cp "$dmg" "$out/TeacherCui-Translate_${version}_${{ matrix.arch }}_signed.dmg"
+          ditto -c -k --sequesterRsrc --keepParent "$app" "$out/TeacherCui-Translate_${version}_${{ matrix.arch }}_signed.app.zip"
+          shasum -a 256 "$out"/*.dmg "$out"/*.zip > "$out/SHA256SUMS.txt"
+
+      - name: Clean up signing keychain
+        if: always()
+        shell: bash
+        run: |
+          rm -f "${SIGNING_P12_PATH:-}" || true
+          if [[ -n "${SIGNING_KEYCHAIN_PATH:-}" ]]; then
+            security delete-keychain "$SIGNING_KEYCHAIN_PATH" || true
+          fi
 
       - name: Upload macOS installer
         uses: actions/upload-artifact@v4
         with:
-          name: TeacherCui-Translate-${{ steps.meta.outputs.version }}-${{ matrix.arch }}
+          name: TeacherCui-Translate-${{ steps.meta.outputs.version }}-${{ matrix.arch }}-signed
           path: macos-teacher-cui-1.3.0/artifacts/${{ matrix.arch }}
           if-no-files-found: error
