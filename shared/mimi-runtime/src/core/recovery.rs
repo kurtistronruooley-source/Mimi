@@ -37,6 +37,8 @@ pub fn normalize_provider_error_code(code: &str) -> &'static str {
         "alibaba_realtime_authentication_failed" => "credential_authentication_failed",
         "alibaba_realtime_idle_timeout" => "alibaba_realtime_idle_timeout",
         "alibaba_realtime_service_unavailable" => "alibaba_realtime_service_unavailable",
+        "gemini_live_service_unavailable" => "gemini_live_service_unavailable",
+        "gemini_transcript_safety_limit" => "gemini_transcript_safety_limit",
         "live_translate_unexpected_session_end" => "live_translate_unexpected_session_end",
         "apple_speech_runtime_service_unavailable" => "apple_speech_runtime_service_unavailable",
         "apple_speech_runtime_timeout" => "apple_speech_runtime_timeout",
@@ -359,6 +361,18 @@ mod schedule_tests {
             assert!(provider_error_is_retryable(normalize_provider_error_code(
                 code
             )));
+        }
+        for code in [
+            "gemini_live_service_unavailable",
+            "gemini_transcript_safety_limit",
+        ] {
+            assert_eq!(normalize_provider_error_code(code), code);
+            assert!(provider_error_is_retryable(code));
+            assert!(!provider_error_requires_user_action(code));
+            assert_eq!(
+                provider_recovery_minimum_delay(code),
+                Duration::from_millis(600)
+            );
         }
         assert_eq!(
             normalize_provider_error_code("gemini_transcribe_authentication_failed"),
@@ -762,6 +776,8 @@ pub fn provider_error_is_retryable(code: &str) -> bool {
             | "alibaba_realtime_provider_error"
             | "alibaba_realtime_idle_timeout"
             | "alibaba_realtime_service_unavailable"
+            | "gemini_live_service_unavailable"
+            | "gemini_transcript_safety_limit"
             | "live_translate_unexpected_session_end"
             | "apple_speech_runtime_service_unavailable"
             | "apple_speech_runtime_timeout"
@@ -779,7 +795,9 @@ pub fn provider_recovery_minimum_delay(code: &str) -> Duration {
         // A new client must not bypass the MT cooldown by replacing the
         // generation after finite retries or bounded final-queue pressure.
         "translation_rate_limited" | "translation_backlog_overflow" => Duration::from_secs(8),
-        "translation_temporarily_unavailable" => Duration::from_millis(600),
+        "translation_temporarily_unavailable"
+        | "gemini_live_service_unavailable"
+        | "gemini_transcript_safety_limit" => Duration::from_millis(600),
         "apple_speech_runtime_service_unavailable"
         | "apple_speech_runtime_timeout"
         | "apple_speech_stream_closed"

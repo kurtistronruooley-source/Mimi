@@ -1003,11 +1003,12 @@ async fn prepare_replacement(client: &GeminiLiveClient) -> Result<(Sink, Stream)
             Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => continue,
             Message::Close(_) => return Err(()),
         };
-        if events == [GeminiLiveServerEvent::SetupComplete] {
-            return Ok((sink, stream));
+        match events.as_slice() {
+            [GeminiLiveServerEvent::SetupComplete] => return Ok((sink, stream)),
+            [GeminiLiveServerEvent::Ignored { .. }] => continue,
+            // Do not discard unexpected transcript or terminal events during setup.
+            _ => return Err(()),
         }
-        // Do not discard unexpected transcript or terminal events during setup.
-        return Err(());
     }
     Err(())
 }
@@ -1095,6 +1096,9 @@ async fn rotate_connection(context: &mut ReceiveContext) -> Result<(), ()> {
     // The replacement must acknowledge its own audioStreamEnd before closing.
     inner.received_final_turn.store(false, Ordering::SeqCst);
     let old_sink = inner.sink.lock().await.replace(next_sink);
+    // Release any in-flight ping awaiting a pong on the retiring socket so it
+    // does not falsely time out after handoff.
+    inner.pong_notify.notify_waiters();
     context.stream = next_stream;
     drop(_content);
     let messages = {
@@ -1209,6 +1213,7 @@ async fn handle_server_event(context: &ReceiveContext, event: GeminiLiveServerEv
             GeminiLiveServerEvent::SetupComplete
                 | GeminiLiveServerEvent::ProviderError { .. }
                 | GeminiLiveServerEvent::GoAway
+                | GeminiLiveServerEvent::Ignored { .. }
         )
     {
         let _ = context.setup.send(SetupState::Rejected);
@@ -1253,7 +1258,18 @@ async fn handle_server_event(context: &ReceiveContext, event: GeminiLiveServerEv
                 note_transcript(context);
                 events
             };
+            let hit_safety_limit = events.iter().any(|event| {
+                matches!(
+                    event,
+                    LiveTranslateServerEvent::Error { code, .. }
+                        if code == "gemini_transcript_safety_limit"
+                )
+            });
             emit_all_if_current(context, events);
+            if hit_safety_limit {
+                cancel_normal_turn_boundary(&context.inner);
+                return true;
+            }
         }
         GeminiLiveServerEvent::TranslationTranscript { text, .. } => {
             *context.inner.last_server_activity.lock().unwrap() = std::time::Instant::now();
@@ -1271,7 +1287,18 @@ async fn handle_server_event(context: &ReceiveContext, event: GeminiLiveServerEv
                 note_transcript(context);
                 events
             };
+            let hit_safety_limit = events.iter().any(|event| {
+                matches!(
+                    event,
+                    LiveTranslateServerEvent::Error { code, .. }
+                        if code == "gemini_transcript_safety_limit"
+                )
+            });
             emit_all_if_current(context, events);
+            if hit_safety_limit {
+                cancel_normal_turn_boundary(&context.inner);
+                return true;
+            }
         }
         GeminiLiveServerEvent::TurnComplete => {
             context.inner.committer.lock().await.turn_complete_received = true;
@@ -1322,16 +1349,24 @@ async fn handle_server_event(context: &ReceiveContext, event: GeminiLiveServerEv
             }
             return true;
         }
-        GeminiLiveServerEvent::ProviderError { code, .. } => {
+        GeminiLiveServerEvent::ProviderError {
+            code,
+            is_recoverable,
+        } => {
             cancel_normal_turn_boundary(&context.inner);
             context.inner.committer.lock().await.reset();
             if setup_is_awaiting {
                 let _ = context.setup.send(SetupState::Rejected);
             } else {
+                let emitted_code = if is_recoverable && code == "unavailable" {
+                    "gemini_live_service_unavailable".into()
+                } else {
+                    format!("gemini_provider_error.{code}")
+                };
                 emit_if_current(
                     context,
                     LiveTranslateServerEvent::Error {
-                        code: format!("gemini_provider_error.{code}"),
+                        code: emitted_code,
                         message: GENERIC_PROVIDER_ERROR.into(),
                     },
                 );

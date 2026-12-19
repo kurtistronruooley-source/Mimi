@@ -1295,69 +1295,16 @@ impl Authorization {
             .suffix(".exe")
             .tempfile_in(directory)
             .map_err(|_| "update_write_failed")?;
-        let client = authority_client_builder(Duration::from_secs(180))
-            .build()
-            .map_err(|_| "update_download_failed")?;
-        let mut response = client
-            .get(format!(
-                "{ORIGIN}/api/v1/releases/{}/installer",
-                release.version
-            ))
-            .send()
-            .await
-            .map_err(|_| "update_download_failed")?;
-        if !response.status().is_success()
-            || response
-                .content_length()
-                .is_some_and(|size| size != release.bytes)
-        {
-            return Err("update_download_failed".into());
-        }
-        let mut total = 0u64;
-        let mut last_progress = Instant::now();
-        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| "update_download_failed")?
-        {
-            total += chunk.len() as u64;
-            if total > release.bytes {
-                return Err("update_checksum_failed".into());
-            }
-            hash.update(&chunk);
-            file.write_all(&chunk).map_err(|_| "update_write_failed")?;
-            if last_progress.elapsed() >= Duration::from_millis(100) || total == release.bytes {
-                on_progress(UpdateDownloadProgress {
-                    downloaded: total,
-                    total: release.bytes,
-                    phase: "downloading",
-                });
-                last_progress = Instant::now();
-            }
-        }
-        on_progress(UpdateDownloadProgress {
-            downloaded: total,
-            total: release.bytes,
-            phase: "verifying",
-        });
-        let actual = hash
-            .finish()
-            .as_ref()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        if total != release.bytes || !actual.eq_ignore_ascii_case(&release.sha256) {
-            return Err("update_checksum_failed".into());
-        }
-        file.as_file()
-            .sync_all()
-            .map_err(|_| "update_write_failed")?;
-        on_progress(UpdateDownloadProgress {
-            downloaded: total,
-            total: release.bytes,
-            phase: "ready",
-        });
+        let url = format!("{ORIGIN}/api/v1/releases/{}/installer", release.version);
+        download_installer_with_resume(
+            &url,
+            release.bytes,
+            &release.sha256,
+            file.as_file_mut(),
+            Duration::from_secs(1),
+            &on_progress,
+        )
+        .await?;
         *installer = Some((file.into_temp_path(), release));
         Ok(())
     }
@@ -1408,6 +1355,147 @@ impl Authorization {
         // User explicitly requested install. Existing normal quit still finalizes history.
         crate::commands::quit_application(self.app.clone(), Arc::clone(session)).await
     }
+}
+
+const MAX_UPDATE_DOWNLOAD_ATTEMPTS: usize = 4;
+
+fn content_range_matches(header: &str, start: u64, total_bytes: u64) -> bool {
+    let Some(spec) = header.trim().strip_prefix("bytes ") else {
+        return false;
+    };
+    let Some((range, size)) = spec.split_once('/') else {
+        return false;
+    };
+    let Some((range_start, range_end)) = range.split_once('-') else {
+        return false;
+    };
+    range_start.parse::<u64>().ok() == Some(start)
+        && range_end.parse::<u64>().ok() == Some(total_bytes.saturating_sub(1))
+        && size.parse::<u64>().ok() == Some(total_bytes)
+}
+
+async fn download_installer_with_resume(
+    url: &str,
+    expected_bytes: u64,
+    expected_sha256: &str,
+    file: &mut std::fs::File,
+    retry_base_delay: Duration,
+    on_progress: &(impl Fn(UpdateDownloadProgress) + Send + Sync),
+) -> Result<(), String> {
+    use std::io::Seek;
+
+    let client = authority_client_builder(Duration::from_secs(300))
+        .connect_timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|_| "update_download_failed")?;
+
+    let mut total = 0u64;
+    let mut last_progress = Instant::now();
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+
+    for attempt in 0..MAX_UPDATE_DOWNLOAD_ATTEMPTS {
+        if attempt > 0 && !retry_base_delay.is_zero() {
+            let multiplier = 1u32 << (attempt.saturating_sub(1).min(3));
+            tokio::time::sleep(retry_base_delay.saturating_mul(multiplier)).await;
+        }
+
+        let mut request = client.get(url);
+        if total > 0 {
+            request = request.header(reqwest::header::RANGE, format!("bytes={total}-"));
+        }
+
+        let mut response = match request.send().await {
+            Ok(response) => response,
+            Err(_) => continue,
+        };
+
+        let status = response.status();
+        if total > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT {
+            let range_ok = response
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|header| content_range_matches(header, total, expected_bytes));
+            let remaining = expected_bytes.saturating_sub(total);
+            let length_ok = response
+                .content_length()
+                .is_none_or(|size| size == remaining);
+            if !range_ok || !length_ok {
+                continue;
+            }
+        } else if status == reqwest::StatusCode::OK {
+            if response
+                .content_length()
+                .is_some_and(|size| size != expected_bytes)
+            {
+                return Err("update_download_failed".into());
+            }
+            if total > 0 {
+                file.set_len(0).map_err(|_| "update_write_failed")?;
+                file.seek(std::io::SeekFrom::Start(0))
+                    .map_err(|_| "update_write_failed")?;
+                total = 0;
+                hash = ring::digest::Context::new(&ring::digest::SHA256);
+            }
+        } else {
+            continue;
+        }
+
+        let mut stream_failed = false;
+        while let Some(chunk_result) = response.chunk().await.transpose() {
+            let chunk = match chunk_result {
+                Ok(chunk) => chunk,
+                Err(_) => {
+                    stream_failed = true;
+                    break;
+                }
+            };
+            total = total.saturating_add(chunk.len() as u64);
+            if total > expected_bytes {
+                return Err("update_checksum_failed".into());
+            }
+            hash.update(&chunk);
+            file.write_all(&chunk).map_err(|_| "update_write_failed")?;
+            if last_progress.elapsed() >= Duration::from_millis(100) || total == expected_bytes {
+                on_progress(UpdateDownloadProgress {
+                    downloaded: total,
+                    total: expected_bytes,
+                    phase: "downloading",
+                });
+                last_progress = Instant::now();
+            }
+        }
+
+        if !stream_failed && total == expected_bytes {
+            break;
+        }
+    }
+
+    if total != expected_bytes {
+        return Err("update_download_failed".into());
+    }
+
+    on_progress(UpdateDownloadProgress {
+        downloaded: total,
+        total: expected_bytes,
+        phase: "verifying",
+    });
+    let actual = hash
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    if !actual.eq_ignore_ascii_case(expected_sha256) {
+        return Err("update_checksum_failed".into());
+    }
+    file.sync_all().map_err(|_| "update_write_failed")?;
+    on_progress(UpdateDownloadProgress {
+        downloaded: total,
+        total: expected_bytes,
+        phase: "ready",
+    });
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1833,5 +1921,134 @@ mod tests {
                 .snapshot_at(start + Duration::from_secs(28_800))
                 .authenticated
         );
+    }
+
+    #[tokio::test]
+    async fn resumable_download_recovers_mid_stream_drop_via_http_206_range() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let payload: Vec<u8> = (0..40_960u32).map(|i| (i % 251) as u8).collect();
+        let expected_sha = ring::digest::digest(&ring::digest::SHA256, &payload)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let split = payload.len() / 2;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_payload = payload.clone();
+        let server = tokio::spawn(async move {
+            // Attempt 1: send HTTP 200 with full Content-Length, then drop after half.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s1.read(&mut buf).await.unwrap();
+            let hdr1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                server_payload.len()
+            );
+            s1.write_all(hdr1.as_bytes()).await.unwrap();
+            s1.write_all(&server_payload[..split]).await.unwrap();
+            s1.shutdown().await.unwrap();
+            drop(s1);
+
+            // Attempt 2: verify Range header and send HTTP 206 with the remaining bytes.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let n = s2.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                req.to_ascii_lowercase()
+                    .contains(&format!("range: bytes={split}-")),
+                "expected Range header in retry request, got: {req}"
+            );
+            let remaining = server_payload.len() - split;
+            let hdr2 = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                split,
+                server_payload.len() - 1,
+                server_payload.len(),
+                remaining
+            );
+            s2.write_all(hdr2.as_bytes()).await.unwrap();
+            s2.write_all(&server_payload[split..]).await.unwrap();
+            s2.shutdown().await.unwrap();
+        });
+
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        let url = format!("http://{addr}/api/v1/releases/1.3.12/installer");
+        download_installer_with_resume(
+            &url,
+            payload.len() as u64,
+            &expected_sha,
+            tmp.as_file_mut(),
+            Duration::ZERO,
+            &|_| {},
+        )
+        .await
+        .expect("resumable download should complete after mid-stream drop");
+
+        server.await.unwrap();
+        let written = std::fs::read(tmp.path()).unwrap();
+        assert_eq!(written, payload);
+    }
+
+    #[tokio::test]
+    async fn resumable_download_resets_cleanly_when_retry_returns_full_200() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let payload: Vec<u8> = (0..16_384u32).map(|i| ((i * 7) % 251) as u8).collect();
+        let expected_sha = ring::digest::digest(&ring::digest::SHA256, &payload)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let split = 4096;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_payload = payload.clone();
+        let server = tokio::spawn(async move {
+            // Attempt 1: truncated 200.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s1.read(&mut buf).await.unwrap();
+            let hdr1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                server_payload.len()
+            );
+            s1.write_all(hdr1.as_bytes()).await.unwrap();
+            s1.write_all(&server_payload[..split]).await.unwrap();
+            drop(s1);
+
+            // Attempt 2: server ignores Range and returns full 200.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = s2.read(&mut buf).await.unwrap();
+            let hdr2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                server_payload.len()
+            );
+            s2.write_all(hdr2.as_bytes()).await.unwrap();
+            s2.write_all(&server_payload).await.unwrap();
+            s2.shutdown().await.unwrap();
+        });
+
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        let url = format!("http://{addr}/api/v1/releases/1.3.12/installer");
+        download_installer_with_resume(
+            &url,
+            payload.len() as u64,
+            &expected_sha,
+            tmp.as_file_mut(),
+            Duration::ZERO,
+            &|_| {},
+        )
+        .await
+        .expect("download should reset cleanly when server replies 200");
+
+        server.await.unwrap();
+        let written = std::fs::read(tmp.path()).unwrap();
+        assert_eq!(written, payload);
     }
 }

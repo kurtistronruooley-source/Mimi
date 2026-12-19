@@ -168,19 +168,10 @@ impl GeminiLiveServerEvent {
             return Ok(vec![Self::SetupComplete]);
         }
         if let Some(error) = value.get("error") {
-            let raw_status = error.get("status").and_then(Value::as_str).unwrap_or("");
-            let code = if raw_status.is_empty() {
-                error
-                    .get("code")
-                    .and_then(Value::as_i64)
-                    .map(|code| format!("http_{code}"))
-                    .unwrap_or_else(|| "provider_error".to_string())
-            } else {
-                sanitize_label(raw_status, 64, "provider_error")
-            };
+            let (code, is_recoverable) = classify_provider_error(error);
             return Ok(vec![Self::ProviderError {
-                is_recoverable: is_recoverable_provider_error(&code),
-                code,
+                code: code.to_string(),
+                is_recoverable,
             }]);
         }
         if value.get("goAway").is_some() {
@@ -204,7 +195,10 @@ fn decode_server_content(
 ) -> Result<Vec<GeminiLiveServerEvent>, GeminiLiveProtocolError> {
     let mut events = Vec::new();
 
-    if let Some(transcription) = content.get("inputTranscription") {
+    if let Some(transcription) = content
+        .get("inputTranscription")
+        .filter(|value| !value.is_null())
+    {
         let text =
             required_transcript_text(transcription, "serverContent.inputTranscription.text")?;
         if !text.is_empty() {
@@ -214,7 +208,10 @@ fn decode_server_content(
             });
         }
     }
-    if let Some(transcription) = content.get("outputTranscription") {
+    if let Some(transcription) = content
+        .get("outputTranscription")
+        .filter(|value| !value.is_null())
+    {
         let text =
             required_transcript_text(transcription, "serverContent.outputTranscription.text")?;
         if !text.is_empty() {
@@ -269,9 +266,9 @@ fn required_transcript_text(
 ) -> Result<String, GeminiLiveProtocolError> {
     match transcription.get("text") {
         Some(Value::String(text)) => Ok(text.clone()),
-        // Protobuf JSON omits an empty string. Live Translate sends legal
-        // language-only transcription updates during silence.
-        None if transcription.is_object() => Ok(String::new()),
+        // Protobuf JSON omits an empty string (or may serialize null). Live
+        // Translate sends legal language-only transcription updates during silence.
+        None | Some(Value::Null) if transcription.is_object() => Ok(String::new()),
         _ => Err(GeminiLiveProtocolError::MissingEventField(field)),
     }
 }
@@ -300,20 +297,33 @@ fn sanitize_label(value: &str, maximum_length: usize, fallback: &str) -> String 
     }
 }
 
-fn is_recoverable_provider_error(code: &str) -> bool {
-    const TERMINAL: [&str; 10] = [
-        "failed_precondition",
-        "http_400",
-        "http_401",
-        "http_403",
-        "http_404",
-        "invalid_argument",
-        "not_found",
-        "permission_denied",
-        "unauthenticated",
-        "unimplemented",
-    ];
-    !TERMINAL.contains(&code)
+fn classify_provider_error(error: &Value) -> (&'static str, bool) {
+    let status = error.get("status");
+    let numeric_code = error.get("code").and_then(Value::as_i64);
+    if status.and_then(Value::as_str) == Some("UNAUTHENTICATED") || numeric_code == Some(401) {
+        return ("unauthenticated", false);
+    }
+    if status.and_then(Value::as_str) == Some("PERMISSION_DENIED") || numeric_code == Some(403) {
+        return ("permission_denied", false);
+    }
+    // Only exact, consistent transient server-side status/code pairs permit
+    // recovery. Never turn arbitrary status/message text into authority.
+    let transient = match status {
+        Some(Value::String(status)) => match status.as_str() {
+            "UNAVAILABLE" => error.get("code").is_none() || numeric_code == Some(503),
+            "INTERNAL" => error.get("code").is_none() || numeric_code == Some(500),
+            "ABORTED" => error.get("code").is_none() || numeric_code == Some(409),
+            "DEADLINE_EXCEEDED" => error.get("code").is_none() || numeric_code == Some(504),
+            _ => false,
+        },
+        None => matches!(numeric_code, Some(409 | 500 | 502 | 503 | 504)),
+        _ => false,
+    };
+    if transient {
+        ("unavailable", true)
+    } else {
+        ("provider_error", false)
+    }
 }
 
 #[cfg(test)]
@@ -469,6 +479,38 @@ mod tests {
             GeminiLiveServerEvent::decode(r#"{"goAway":{"timeLeft":"private"}}"#).unwrap(),
             vec![GeminiLiveServerEvent::GoAway]
         );
+        assert_eq!(
+            GeminiLiveServerEvent::decode(
+                r#"{"serverContent":{"inputTranscription":{"text":null,"languageCode":"en"},"outputTranscription":null}}"#
+            )
+            .unwrap(),
+            vec![GeminiLiveServerEvent::Ignored {
+                kind: "serverContent".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn provider_errors_classify_exact_transient_and_terminal_pairs() {
+        for (payload, expected_code, expected_recoverable) in [
+            (serde_json::json!({"status":"UNAVAILABLE","code":503}), "unavailable", true),
+            (serde_json::json!({"code":503}), "unavailable", true),
+            (serde_json::json!({"status":"INTERNAL","code":500}), "unavailable", true),
+            (serde_json::json!({"status":"ABORTED","code":409}), "unavailable", true),
+            (serde_json::json!({"status":"DEADLINE_EXCEEDED","code":504}), "unavailable", true),
+            (serde_json::json!({"status":"INTERNAL","code":400}), "provider_error", false),
+            (serde_json::json!({"status":"ABORTED","code":429}), "provider_error", false),
+            (serde_json::json!({"status":"UNAUTHENTICATED","code":401}), "unauthenticated", false),
+            (serde_json::json!({"status":"PERMISSION_DENIED","code":403}), "permission_denied", false),
+        ] {
+            assert_eq!(
+                GeminiLiveServerEvent::decode_value(&serde_json::json!({"error": payload})).unwrap(),
+                vec![GeminiLiveServerEvent::ProviderError {
+                    code: expected_code.into(),
+                    is_recoverable: expected_recoverable,
+                }]
+            );
+        }
     }
 
     #[test]

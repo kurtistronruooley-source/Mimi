@@ -113,6 +113,14 @@ impl SafeFailure {
             "subtitle_text_too_large" => {
                 Some(("subtitles", "size_limit", "SUBTITLE_TEXT_TOO_LARGE"))
             }
+            "gemini_live_service_unavailable" => Some((
+                "websocket_connection",
+                "service_error",
+                "GEMINI_LIVE_SERVICE_UNAVAILABLE",
+            )),
+            "gemini_transcript_safety_limit" => {
+                Some(("subtitles", "size_limit", "GEMINI_TRANSCRIPT_SAFETY_LIMIT"))
+            }
             "transport_error" => Some(("websocket_connection", "transport", "TRANSPORT_ERROR")),
             "baidu_unexpected_session_end"
             | "Baidu realtime translation ended the session unexpectedly." => Some((
