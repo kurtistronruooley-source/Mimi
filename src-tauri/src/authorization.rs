@@ -17,7 +17,11 @@ pub use quota::QuotaSnapshot;
 pub use saved_password::SavedPasswordStatus;
 use saved_password::SavedPasswordStore;
 
-const ORIGIN: &str = "https://zhushou.aiemail.xin";
+const PRIMARY_ORIGIN: &str = "https://nas.aiemail.xin:6688";
+const FALLBACK_ORIGIN: &str = "https://zhushou.aiemail.xin";
+const PRIMARY_ORIGIN_COOLDOWN: Duration = Duration::from_secs(300);
+#[cfg(test)]
+const ORIGIN: &str = FALLBACK_ORIGIN;
 const HEARTBEAT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Serialize)]
@@ -228,7 +232,9 @@ pub struct Authorization {
     state: Mutex<AuthState>,
     // Transitions and stop completion are serialized; network heartbeats are not.
     operation: AsyncMutex<()>,
-    client: reqwest::Client,
+    primary_client: reqwest::Client,
+    fallback_client: reqwest::Client,
+    primary_cooldown_until: Mutex<Option<Instant>>,
     ui_test: bool,
     /// A real-service diagnostic build may bypass the Teacher Cui authority,
     /// but only when compiled with `real-demo` and using the isolated Demo
@@ -357,9 +363,14 @@ fn authority_client_builder(timeout: Duration) -> reqwest::ClientBuilder {
 
 impl Authorization {
     pub fn new(app: AppHandle, ui_test: bool) -> Arc<Self> {
-        let client = authority_client_builder(Duration::from_secs(8))
+        let primary_client = authority_client_builder(Duration::from_secs(6))
+            .connect_timeout(Duration::from_millis(3500))
             .build()
-            .expect("build fixed-origin authorization client");
+            .expect("build primary direct authorization client");
+        let fallback_client = authority_client_builder(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(6))
+            .build()
+            .expect("build fallback tunnel authorization client");
         let directory = if ui_test {
             None
         } else {
@@ -373,7 +384,9 @@ impl Authorization {
             app,
             state: Mutex::new(AuthState::default()),
             operation: AsyncMutex::new(()),
-            client,
+            primary_client,
+            fallback_client,
+            primary_cooldown_until: Mutex::new(None),
             ui_test,
             installer: AsyncMutex::new(None),
             billing: BillingMeter::new(
@@ -527,50 +540,34 @@ impl Authorization {
         }
     }
 
+    fn ordered_origins(&self, now: Instant) -> [&'static str; 2] {
+        ordered_origins_at(&self.primary_cooldown_until, now)
+    }
+
     async fn request(&self, path: &str, token: Option<&str>, body: serde_json::Value) -> Reply {
         let Ok(bytes) = serde_json::to_vec(&body) else {
             return Reply::Unavailable;
         };
-        let mut request = self
-            .client
-            .post(format!("{ORIGIN}/api/v1/{path}"))
-            .header("Content-Type", "application/json")
-            .body(bytes);
-        if let Some(token) = token {
-            request = request.bearer_auth(token);
-        }
-        let Ok(mut response) = request.send().await else {
-            return Reply::Unavailable;
-        };
-        let status = response.status();
-        if (status.is_server_error() && status.as_u16() != 503)
-            || status.is_redirection()
-            || response.content_length().is_some_and(|n| n > 32768)
-        {
-            return Reply::Unavailable;
-        }
-        let mut bytes = Vec::new();
-        loop {
-            match response.chunk().await {
-                Ok(Some(chunk)) if bytes.len() + chunk.len() <= 32768 => {
-                    bytes.extend_from_slice(&chunk)
+        let origins = self.ordered_origins(Instant::now());
+        for origin in origins {
+            let client = if origin == PRIMARY_ORIGIN {
+                &self.primary_client
+            } else {
+                &self.fallback_client
+            };
+            let reply = request_against_origin(client, origin, path, token, &bytes).await;
+            if !matches!(reply, Reply::Unavailable) {
+                if origin == PRIMARY_ORIGIN {
+                    *self.primary_cooldown_until.lock().unwrap() = None;
                 }
-                Ok(None) => break,
-                _ => return Reply::Unavailable,
+                return reply;
+            }
+            if origin == PRIMARY_ORIGIN {
+                *self.primary_cooldown_until.lock().unwrap() =
+                    Some(Instant::now() + PRIMARY_ORIGIN_COOLDOWN);
             }
         }
-        if status.is_success() {
-            return if status.as_u16() == 204 {
-                Reply::Success(serde_json::json!({}))
-            } else {
-                serde_json::from_slice(&bytes)
-                    .map(Reply::Success)
-                    .unwrap_or(Reply::Unavailable)
-            };
-        }
-        serde_json::from_slice(&bytes)
-            .map(Reply::Rejected)
-            .unwrap_or(Reply::Unavailable)
+        Reply::Unavailable
     }
 
     async fn accept(&self, value: serde_json::Value, requested_at: Instant) -> Result<(), String> {
@@ -1295,9 +1292,11 @@ impl Authorization {
             .suffix(".exe")
             .tempfile_in(directory)
             .map_err(|_| "update_write_failed")?;
-        let url = format!("{ORIGIN}/api/v1/releases/{}/installer", release.version);
+        let urls = self
+            .ordered_origins(Instant::now())
+            .map(|origin| format!("{origin}/api/v1/releases/{}/installer", release.version));
         download_installer_with_resume(
-            &url,
+            &urls,
             release.bytes,
             &release.sha256,
             file.as_file_mut(),
@@ -1359,6 +1358,69 @@ impl Authorization {
 
 const MAX_UPDATE_DOWNLOAD_ATTEMPTS: usize = 4;
 
+fn ordered_origins_at(
+    cooldown_until: &Mutex<Option<Instant>>,
+    now: Instant,
+) -> [&'static str; 2] {
+    let cooling = cooldown_until
+        .lock()
+        .unwrap()
+        .is_some_and(|until| now < until);
+    if cooling {
+        [FALLBACK_ORIGIN, PRIMARY_ORIGIN]
+    } else {
+        [PRIMARY_ORIGIN, FALLBACK_ORIGIN]
+    }
+}
+
+async fn request_against_origin(
+    client: &reqwest::Client,
+    origin: &str,
+    path: &str,
+    token: Option<&str>,
+    body: &[u8],
+) -> Reply {
+    let mut request = client
+        .post(format!("{origin}/api/v1/{path}"))
+        .header("Content-Type", "application/json")
+        .body(body.to_vec());
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    let Ok(mut response) = request.send().await else {
+        return Reply::Unavailable;
+    };
+    let status = response.status();
+    if (status.is_server_error() && status.as_u16() != 503)
+        || status.is_redirection()
+        || response.content_length().is_some_and(|n| n > 32768)
+    {
+        return Reply::Unavailable;
+    }
+    let mut bytes = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if bytes.len() + chunk.len() <= 32768 => {
+                bytes.extend_from_slice(&chunk)
+            }
+            Ok(None) => break,
+            _ => return Reply::Unavailable,
+        }
+    }
+    if status.is_success() {
+        return if status.as_u16() == 204 {
+            Reply::Success(serde_json::json!({}))
+        } else {
+            serde_json::from_slice(&bytes)
+                .map(Reply::Success)
+                .unwrap_or(Reply::Unavailable)
+        };
+    }
+    serde_json::from_slice(&bytes)
+        .map(Reply::Rejected)
+        .unwrap_or(Reply::Unavailable)
+}
+
 fn content_range_matches(header: &str, start: u64, total_bytes: u64) -> bool {
     let Some(spec) = header.trim().strip_prefix("bytes ") else {
         return false;
@@ -1375,7 +1437,7 @@ fn content_range_matches(header: &str, start: u64, total_bytes: u64) -> bool {
 }
 
 async fn download_installer_with_resume(
-    url: &str,
+    urls: &[String],
     expected_bytes: u64,
     expected_sha256: &str,
     file: &mut std::fs::File,
@@ -1384,8 +1446,12 @@ async fn download_installer_with_resume(
 ) -> Result<(), String> {
     use std::io::Seek;
 
+    if urls.is_empty() {
+        return Err("update_download_failed".into());
+    }
+
     let client = authority_client_builder(Duration::from_secs(300))
-        .connect_timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(12))
         .build()
         .map_err(|_| "update_download_failed")?;
 
@@ -1399,6 +1465,7 @@ async fn download_installer_with_resume(
             tokio::time::sleep(retry_base_delay.saturating_mul(multiplier)).await;
         }
 
+        let url = &urls[attempt % urls.len()];
         let mut request = client.get(url);
         if total > 0 {
             request = request.header(reqwest::header::RANGE, format!("bytes={total}-"));
@@ -1978,7 +2045,7 @@ mod tests {
         let mut tmp = tempfile::NamedTempFile::new().unwrap();
         let url = format!("http://{addr}/api/v1/releases/1.3.12/installer");
         download_installer_with_resume(
-            &url,
+            std::slice::from_ref(&url),
             payload.len() as u64,
             &expected_sha,
             tmp.as_file_mut(),
@@ -2037,7 +2104,7 @@ mod tests {
         let mut tmp = tempfile::NamedTempFile::new().unwrap();
         let url = format!("http://{addr}/api/v1/releases/1.3.12/installer");
         download_installer_with_resume(
-            &url,
+            std::slice::from_ref(&url),
             payload.len() as u64,
             &expected_sha,
             tmp.as_file_mut(),
@@ -2050,5 +2117,98 @@ mod tests {
         server.await.unwrap();
         let written = std::fs::read(tmp.path()).unwrap();
         assert_eq!(written, payload);
+    }
+
+    #[tokio::test]
+    async fn dual_origin_fails_over_and_resumes_installer_across_primary_and_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let now = Instant::now();
+        let cooldown = Mutex::new(None);
+        assert_eq!(
+            ordered_origins_at(&cooldown, now),
+            [PRIMARY_ORIGIN, FALLBACK_ORIGIN]
+        );
+        *cooldown.lock().unwrap() = Some(now + PRIMARY_ORIGIN_COOLDOWN);
+        assert_eq!(
+            ordered_origins_at(&cooldown, now + Duration::from_secs(30)),
+            [FALLBACK_ORIGIN, PRIMARY_ORIGIN]
+        );
+        assert_eq!(
+            ordered_origins_at(&cooldown, now + PRIMARY_ORIGIN_COOLDOWN),
+            [PRIMARY_ORIGIN, FALLBACK_ORIGIN]
+        );
+
+        // Primary drops half-way through installer download; fallback resumes via HTTP 206.
+        let payload: Vec<u8> = (0..32_768u32).map(|i| ((i * 13) % 251) as u8).collect();
+        let expected_sha = ring::digest::digest(&ring::digest::SHA256, &payload)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let split = 12_288;
+
+        let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary_listener.local_addr().unwrap();
+        let fallback_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fallback_addr = fallback_listener.local_addr().unwrap();
+
+        let p1 = payload.clone();
+        let primary_server = tokio::spawn(async move {
+            let (mut s, _) = primary_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await.unwrap();
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                p1.len()
+            );
+            s.write_all(hdr.as_bytes()).await.unwrap();
+            s.write_all(&p1[..split]).await.unwrap();
+        });
+
+        let p2 = payload.clone();
+        let fallback_server = tokio::spawn(async move {
+            let (mut s, _) = fallback_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n = s.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                req.to_ascii_lowercase()
+                    .contains(&format!("range: bytes={split}-")),
+                "fallback must receive Range header from primary partial progress: {req}"
+            );
+            let remaining = p2.len() - split;
+            let hdr = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                split,
+                p2.len() - 1,
+                p2.len(),
+                remaining
+            );
+            s.write_all(hdr.as_bytes()).await.unwrap();
+            s.write_all(&p2[split..]).await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+
+        let urls = vec![
+            format!("http://{primary_addr}/api/v1/releases/1.3.12/installer"),
+            format!("http://{fallback_addr}/api/v1/releases/1.3.12/installer"),
+        ];
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        download_installer_with_resume(
+            &urls,
+            payload.len() as u64,
+            &expected_sha,
+            tmp.as_file_mut(),
+            Duration::ZERO,
+            &|_| {},
+        )
+        .await
+        .expect("installer download should seamlessly fail over from primary to fallback");
+
+        primary_server.await.unwrap();
+        fallback_server.await.unwrap();
+        assert_eq!(std::fs::read(tmp.path()).unwrap(), payload);
     }
 }
